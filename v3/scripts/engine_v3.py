@@ -518,13 +518,22 @@ class ParcelDetectorEngine:
             s_col = {"NORMAL": GREEN, "DEFECT": RED, "REVIEW": YELLOW, "ERROR": ORANGE_ERR}.get(o["condition"], YELLOW)
 
             cv2.rectangle(vis, (x1, y1), (x2, y2), b_col, lw)
+            for reg in o.get("analyzed_regions") or []:
+                if reg.get("status") not in ("NORMAL_REGION", "UNCERTAIN"):
+                    continue
+                ax, ay, bx, by = (int(round(v)) for v in reg["bbox"])
+                cv2.rectangle(vis, (ax, ay), (bx, by), GREEN if reg["status"] == "NORMAL_REGION" else YELLOW, 1)
+            for reg in o.get("damage_regions") or []:
+                ax, ay, bx, by = (int(round(v)) for v in reg["bbox"])
+                cv2.rectangle(vis, (ax, ay), (bx, by), RED, lw)
+                cv2.putText(vis, str(reg.get("label", "SUSPECTED DAMAGE")), (max(0, ax), max(12, ay - 4)), font, 0.42 * s, RED, 1, cv2.LINE_AA)
             arm = max(12, int(16 * s))
             cv2.line(vis, (cx - arm, cy), (cx + arm, cy), b_col, lw)
             cv2.line(vis, (cx, cy - arm), (cx, cy + arm), b_col, lw)
             cv2.circle(vis, (cx, cy), max(4, lw + 1), YELLOW, -1)
 
             c_prob_txt = f" (N:{o['normal_prob']*100:.0f}%/D:{o['defect_prob']*100:.0f}%)" if "normal_prob" in o else ""
-            t1 = f"#{o['object_id']} {o['class']} Conf:{o['confidence']:.2f} Center:({cx},{cy})px"
+            t1 = f"#{o['object_id']} {o.get('condition_class', o['class'])} Conf:{o['confidence']:.2f} Center:({cx},{cy})px"
             t2 = f"STATUS: {o['condition']}{c_prob_txt} | robot_ready: false"
             (w1, h1), _ = cv2.getTextSize(t1, font, 0.56 * s, 2)
             (w2, h2), _ = cv2.getTextSize(t2, font, 0.52 * s, 2)
@@ -562,6 +571,13 @@ class RealtimeStreamController:
         self._lock = threading.Lock()
         self._thread: threading.Thread | None = None
         self._stop_evt = threading.Event()
+        self._analysis_gate = threading.Lock()
+        self._control_lock = threading.Lock()
+        self._capture_epoch = 0
+        self.analysis_jpeg = make_placeholder_jpeg("WAITING FOR ANALYSIS", "No completed inspection yet.")
+        self.analysis_state = "IDLE"
+        self.analysis_sequence = 0
+        self.analysis_capture_time = None
         self.state = "STOPPED"  # STOPPED | RUNNING | PAUSED | ERROR
         self.source_spec = "camera:0"
         self.conf = 0.25
@@ -612,6 +628,8 @@ class RealtimeStreamController:
 
             if cap is None or not cap.isOpened():
                 raise RuntimeError(f"CAMERA_NOT_AVAILABLE (index={idx}): 카메라 연결 또는 OS 카메라 권한을 확인하세요.")
+                        # Backends may ignore this hint; continuous reading below also drops queued frames.
+            cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)
             for _ in range(25):
                 ok, frame = cap.read()
                 if ok and frame is not None and frame.size > 0:
@@ -634,146 +652,224 @@ class RealtimeStreamController:
                 raise RuntimeError(f"VIDEO_EMPTY: {vpath}")
             return cap, frame, True
 
+    def _clear_analysis_locked(self, state: str) -> None:
+        self._capture_epoch += 1
+        self.latest_objects = []
+        self.analysis_state = state
+        self.analysis_capture_time = None
+        self.analysis_sequence += 1
+        self.analysis_jpeg = make_placeholder_jpeg(state, "No current inspection result.")
+        self.metrics.update(inference_ms=0.0, analysis_fps=0.0, parcel_count=0,
+                            max_confidence=0.0, mean_confidence=0.0)
+
     def start(self, source_spec: str | None = None, conf: float | None = None,
               condition_mode: str | None = None) -> dict:
-        if source_spec:
-            self.source_spec = source_spec
-        if conf is not None:
-            self.conf = max(0.05, min(0.95, float(conf)))
-        if condition_mode in ("ai_clip", "unverified_only"):
-            self.condition_mode = condition_mode
-
-        with self._lock:
-            if self.state == "PAUSED" and (source_spec is None or source_spec == self.source_spec) and self._thread and self._thread.is_alive():
-                self.state = "RUNNING"
-                self.camera_status["state"] = "CONNECTED"
+        # Serialize start/stop; never reuse the stop event of a previous capture.
+        with self._control_lock:
+            self._stop_capture()
+            if self._thread and self._thread.is_alive():
                 return self.get_payload()
-
-        self.stop()
-        with self._lock:
-            self.state = "STARTING"
-            self.camera_status.update(state="CONNECTING", source=self.source_spec, error=None)
-            self.metrics["frames_processed"] = 0
-        self._stop_evt.clear()
-        self._thread = threading.Thread(target=self._loop, daemon=True)
-        self._thread.start()
-        # 카메라 콜드 스타트 및 첫 프레임 추론 완료 시점까지 최대 8.0초 대기
-        for _ in range(160):
-            if self.state == "ERROR" or (self.state == "RUNNING" and self.metrics["frames_processed"] >= 1):
-                break
-            time.sleep(0.05)
+            if source_spec:
+                self.source_spec = source_spec
+            if conf is not None:
+                self.conf = max(0.05, min(0.95, float(conf)))
+            if condition_mode in ("ai_clip", "unverified_only"):
+                self.condition_mode = condition_mode
+            event = threading.Event()
+            self._stop_evt = event
+            with self._lock:
+                self.state = "STARTING"
+                self.camera_status.update(state="CONNECTING", source=self.source_spec, error=None)
+                self.metrics["frames_processed"] = 0
+                self.metrics["preview_frames"] = 0
+                self._clear_analysis_locked("ANALYZING")
+            self._thread = threading.Thread(target=self._loop, args=(event,), daemon=True)
+            self._thread.start()
+        # Return immediately; the browser polls for the first preview.
         return self.get_payload()
 
     def pause(self) -> dict:
-        with self._lock:
+        with self._control_lock, self._lock:
             if self.state == "RUNNING":
                 self.state = "PAUSED"
                 self.camera_status["state"] = "PAUSED"
+                self._clear_analysis_locked("PAUSED")
+                self.metrics["fps"] = 0.0
                 self.updated_at = datetime.now().isoformat(timespec="milliseconds")
         return self.get_payload()
 
-    def stop(self) -> dict:
+    def _stop_capture(self) -> None:
         self._stop_evt.set()
         th = self._thread
         if th and th.is_alive():
             th.join(timeout=2.0)
-        self._thread = None
+        alive = bool(th and th.is_alive())
+        if not alive:
+            self._thread = None
         with self._lock:
-            self.state = "STOPPED"
-            self.camera_status.update(state="STOPPED", error=None)
+            self.state = "ERROR" if alive else "STOPPED"
+            self.camera_status.update(state=self.state, error="CAMERA_STOP_TIMEOUT" if alive else None)
             self.metrics["fps"] = 0.0
-            self.latest_jpeg = make_placeholder_jpeg(
-                "Stream Stopped",
-                "Camera/video capture released cleanly. Click [Start] to resume."
-            )
+            self._clear_analysis_locked(self.state)
+            self.latest_jpeg = make_placeholder_jpeg(self.state, "Camera capture stopped.", is_error=alive)
             self.updated_at = datetime.now().isoformat(timespec="milliseconds")
+
+    def stop(self) -> dict:
+        with self._control_lock:
+            self._stop_capture()
         return self.get_payload()
 
-    def _loop(self) -> None:
+    @staticmethod
+    def _preview_jpeg(frame: np.ndarray) -> bytes:
+        if frame.shape[1] > 1280:
+            sc = 1280.0 / frame.shape[1]
+            frame = cv2.resize(frame, (1280, int(round(frame.shape[0] * sc))), interpolation=cv2.INTER_AREA)
+        ok, buf = cv2.imencode(".jpg", frame, [cv2.IMWRITE_JPEG_QUALITY, 78])
+        return buf.tobytes() if ok else b""
+
+    def _loop(self, event: threading.Event) -> None:
         spec = self.source_spec
+        cap = None
+        wake = threading.Event()
+        # Single overwrite slot: no FIFO/backlog of old frames.
+        slot: dict[str, Any] = {}
+        worker = None
         try:
             cap, first_frame, is_video_file = self._open_capture(spec)
-        except Exception as e:
-            msg = str(e)
+            if event.is_set():
+                return
+            h0, w0 = first_frame.shape[:2]
+            src_fps = cap.get(cv2.CAP_PROP_FPS) if is_video_file else 0.0
+            period = 1.0 / min(max(src_fps, 8.0), 25.0) if is_video_file else 1.0 / 20.0
             with self._lock:
-                self.state = "ERROR"
-                self.latest_objects = []
-                self.metrics.update(fps=0.0, inference_ms=0.0, parcel_count=0, max_confidence=0.0, mean_confidence=0.0)
-                self.camera_status.update(state="CAMERA_ERROR", source=spec, width=None, height=None, error=msg)
-                ascii_err = msg.split(":", 1)[0] + " - Check camera device or macOS Camera Privacy settings."
-                self.latest_jpeg = make_placeholder_jpeg("CAMERA / STREAM CONNECTION ERROR", ascii_err, is_error=True)
-                self.updated_at = datetime.now().isoformat(timespec="milliseconds")
-            return
+                if event.is_set():
+                    return
+                self.state = "RUNNING"
+                self.camera_status.update(state="CONNECTED", source=spec, width=w0, height=h0, error=None)
 
-        h0, w0 = first_frame.shape[:2]
-        src_fps = cap.get(cv2.CAP_PROP_FPS) if is_video_file else 0.0
-        target_period = (1.0 / min(max(src_fps, 8.0), 25.0)) if is_video_file else 0.0
+            def analyze_latest():
+                last_seq = -1
+                last_done = None
+                while not event.is_set():
+                    if not wake.wait(0.1):
+                        continue
+                    # Old session inference must finish before a new session starts inference.
+                    if not self._analysis_gate.acquire(timeout=0.1):
+                        continue
+                    try:
+                        with self._lock:
+                            if event.is_set() or self.state != "RUNNING":
+                                wake.clear()
+                                continue
+                            sample = dict(slot)
+                            wake.clear()
+                        if not sample or sample["seq"] == last_seq:
+                            continue
+                        last_seq = sample["seq"]
+                        frame = sample["frame"]
+                        err = None
+                        try:
+                            objects, infer_ms = self.engine.infer_frame(
+                                frame, conf=sample["conf"], condition_mode=sample["mode"])
+                            vis = self.engine.render_frame(frame, objects, 0.0, infer_ms,
+                                                           "ANALYZED FRAME", stream_state="RESULT")
+                            jpg = self._preview_jpeg(vis)
+                            if not jpg:
+                                raise RuntimeError("ANALYSIS_JPEG_FAILED")
+                        except Exception as exc:
+                            objects, infer_ms = [], 0.0
+                            err = f"{type(exc).__name__}: {exc}"
+                            jpg = make_placeholder_jpeg("ANALYSIS ERROR", err, is_error=True)
+                        now = time.perf_counter()
+                        rate = 1.0 / max(now - last_done, 0.001) if last_done else 0.0
+                        last_done = now
+                        with self._lock:
+                            if (event.is_set() or self.state != "RUNNING"
+                                    or sample["epoch"] != self._capture_epoch):
+                                continue
+                            self.latest_objects = objects
+                            self.analysis_jpeg = jpg
+                            self.analysis_capture_time = sample["captured"]
+                            self.analysis_sequence += 1
+                            self.analysis_state = "ERROR" if err or any(o.get("condition") == "ERROR" for o in objects) else "RESULT"
+                            confs = [o["confidence"] for o in objects]
+                            self.metrics.update(inference_ms=round(infer_ms, 2),
+                                analysis_fps=round(rate, 2), parcel_count=len(objects),
+                                max_confidence=round(max(confs), 4) if confs else 0.0,
+                                mean_confidence=round(float(np.mean(confs)), 4) if confs else 0.0,
+                                frames_processed=self.metrics["frames_processed"] + 1,
+                                analysis_error=err)
+                            self.updated_at = datetime.now().isoformat(timespec="milliseconds")
+                    finally:
+                        self._analysis_gate.release()
 
-        with self._lock:
-            self.state = "RUNNING"
-            self.camera_status.update(state="CONNECTED", source=spec, width=w0, height=h0, error=None)
-
-        frame = first_frame
-        first_iter = True
-        fps_ema = 0.0
-        t_last = time.perf_counter()
-
-        try:
-            while not self._stop_evt.is_set():
-                if self.state == "PAUSED":
-                    time.sleep(0.06)
-                    t_last = time.perf_counter()
-                    continue
-
-                loop_t0 = time.perf_counter()
-                if not first_iter:
+            worker = threading.Thread(target=analyze_latest, daemon=True)
+            worker.start()
+            frame = first_frame
+            seq = 0
+            last_preview = None
+            last_publish = None
+            fps_ema = 0.0
+            while not event.is_set():
+                tick = time.perf_counter()
+                if seq:
                     ok, frame = cap.read()
                     if not ok or frame is None:
                         if is_video_file and self.loop_video:
                             cap.set(cv2.CAP_PROP_POS_FRAMES, 0)
                             ok, frame = cap.read()
                         if not ok or frame is None:
-                            break
-                first_iter = False
-
-                objects, infer_ms = self.engine.infer_frame(
-                    frame, conf=self.conf, condition_mode=self.condition_mode
-                )
-                now = time.perf_counter()
-                inst_fps = 1.0 / max(now - t_last, 1e-4)
-                t_last = now
-                fps_ema = inst_fps if fps_ema == 0.0 else (0.75 * fps_ema + 0.25 * inst_fps)
-
-                vis = self.engine.render_frame(frame, objects, fps_ema, infer_ms, spec, stream_state=self.state)
-                # 웹 대시보드 전송 대역폭 최적화 (최대 가로 1280px 리사이즈 인코딩, 좌표는 원본 픽셀 유지)
-                if vis.shape[1] > 1280:
-                    sc = 1280.0 / vis.shape[1]
-                    vis_enc = cv2.resize(vis, (1280, int(round(vis.shape[0] * sc))), interpolation=cv2.INTER_AREA)
-                else:
-                    vis_enc = vis
-                ok_jpg, buf = cv2.imencode(".jpg", vis_enc, [cv2.IMWRITE_JPEG_QUALITY, 82])
-                confs = [o["confidence"] for o in objects]
-
+                            if is_video_file:
+                                break
+                            raise RuntimeError("CAMERA_FRAME_READ_FAILED")
+                seq += 1
                 with self._lock:
-                    self.latest_objects = objects
-                    if ok_jpg:
-                        self.latest_jpeg = buf.tobytes()
-                    self.metrics = {
-                        "fps": round(fps_ema, 2),
-                        "inference_ms": round(infer_ms, 2),
-                        "parcel_count": len(objects),
-                        "max_confidence": round(max(confs), 4) if confs else 0.0,
-                        "mean_confidence": round(float(np.mean(confs)), 4) if confs else 0.0,
-                        "frames_processed": self.metrics["frames_processed"] + 1,
-                    }
-                    self.updated_at = datetime.now().isoformat(timespec="milliseconds")
-
-                if target_period > 0:
-                    rem = target_period - (time.perf_counter() - loop_t0)
-                    if rem > 0:
-                        time.sleep(rem)
+                    running = self.state == "RUNNING" and not event.is_set()
+                    epoch = self._capture_epoch
+                    if running:
+                        slot.update(frame=frame, seq=seq, captured=tick, epoch=epoch,
+                                    conf=self.conf, mode=self.condition_mode)
+                        wake.set()
+                if running and (last_publish is None or tick - last_publish >= period * 0.9):
+                    jpg = self._preview_jpeg(frame)
+                    now = time.perf_counter()
+                    if last_preview is not None:
+                        instant = 1.0 / max(now - last_preview, 0.001)
+                        fps_ema = instant if not fps_ema else 0.75 * fps_ema + 0.25 * instant
+                    last_preview = now
+                    last_publish = tick
+                    with self._lock:
+                        if not event.is_set() and self.state == "RUNNING" and epoch == self._capture_epoch:
+                            if jpg:
+                                self.latest_jpeg = jpg
+                            self.metrics["fps"] = round(fps_ema, 2)
+                            self.metrics["preview_frames"] = self.metrics.get("preview_frames", 0) + 1
+                # Live camera is continuously drained; only preview encoding is throttled.
+                if is_video_file:
+                    event.wait(max(0.0, period - (time.perf_counter() - tick)))
+                elif not running:
+                    event.wait(0.01)
+        except Exception as exc:
+            if not event.is_set():
+                with self._lock:
+                    self.state = "ERROR"
+                    self.camera_status.update(state="CAMERA_ERROR", source=spec, error=str(exc))
+                    self._clear_analysis_locked("ERROR")
+                    self.latest_jpeg = make_placeholder_jpeg("CAMERA ERROR", str(exc), is_error=True)
+                    self.metrics["fps"] = 0.0
         finally:
-            cap.release()
+            if not event.is_set():
+                with self._lock:
+                    if self.state == "RUNNING":
+                        self.state = "STOPPED"
+                        self.camera_status.update(state="STOPPED")
+                        self._clear_analysis_locked("STOPPED")
+                        self.metrics["fps"] = 0.0
+            event.set()
+            wake.set()
+            if cap is not None:
+                cap.release()
+            # In-flight inference may finish later, but cannot publish after event.set().
 
     def get_payload(self) -> dict[str, Any]:
         with self._lock:
@@ -789,6 +885,10 @@ class RealtimeStreamController:
                 "model_status": self.engine.model_status,
                 "camera_status": dict(self.camera_status),
                 "metrics": dict(self.metrics),
+                "analysis_state": self.analysis_state,
+                "analysis_sequence": self.analysis_sequence,
+                "analysis_age_ms": round((time.perf_counter() - self.analysis_capture_time) * 1000.0) if self.analysis_capture_time is not None else None,
+                "objects_are_last_analyzed_frame": True,
                 "coordinate_systems": {
                     "camera_frame": {
                         "coordinate_system": "image_pixel",
