@@ -212,8 +212,8 @@ README_WINDOWS_MD = """# ParcelVision AI V3 — Windows 팀원 공유용 독립 
 ## 3. 색상 및 판별 표시 기준
 
 - **정상 (`NORMAL`) — 초록색 박스**: `box_normal` (정상 상자), `bag_normal` (정상 비닐)
-- **불량 의심 (`DEFECT`) — 빨간색 박스**: `box_dent` (상자 찌그러짐), `box_tear` (상자 찢어짐), `bag_tear` (비닐 찢어짐)
-- **검토 필요 / 빈 배경 (`REVIEW` / `NO_PARCEL_DETECTED`) — 노란색 표시**: 경계 구간이거나 화면에 택배가 없는 경우 억지로 정상 판정하지 않고 노란색 검토 상태로 분리합니다.
+- **불량 의심 (`DEFECT`) — 빨간색 박스**: `box_dent` (상자 찌그러짐), `box_tear` (상자 찢어짐), `bag_tear` (비닐 찢어짐), `box_orientation` (운송장이 윗면에 없음)
+- **검토 필요 / 빈 배경 (`REVIEW` / `NO_PARCEL_DETECTED`) — 노란색 표시**: 경계 구간이거나 운송장 위치가 가려졌거나 화면에 택배가 없는 경우 정상 판정을 보류합니다.
 - **오류 (`ERROR`) — 주황/빨간색 경고**: 가중치 누락·손상·추론 실패 시 절대 정상(`NORMAL`)으로 처리하지 않고 `ERROR`를 표시합니다.
 - 상단 드롭다운에서 언제든 **`🔒 보수 모드 (UNVERIFIED 고정)`** 로도 전환할 수 있습니다.
 
@@ -246,7 +246,10 @@ def build_zip() -> dict:
 
         shutil.copy2(stage1_pt, pkg_dir / "v2" / "models" / stage1_pt.name)
         shutil.copy2(stage2_pt, pkg_dir / "v3" / "models" / stage2_pt.name)
-        for sname in ("engine_v3.py", "condition_analyzer.py", "dashboard_server.py"):
+        (pkg_dir / "v3" / "config").mkdir(parents=True)
+        shutil.copy2(V3_DIR / "config" / "judgment_policy.yaml", pkg_dir / "v3" / "config" / "judgment_policy.yaml")
+        for sname in ("engine_v3.py", "condition_analyzer.py", "local_damage_analyzer.py",
+                      "box_orientation.py", "tracker_v31.py", "dashboard_server.py"):
             shutil.copy2(V3_DIR / "scripts" / sname, pkg_dir / "v3" / "scripts" / sname)
 
         (pkg_dir / "requirements.txt").write_text(REQUIREMENTS_DIST, encoding="utf-8")

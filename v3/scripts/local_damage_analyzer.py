@@ -15,6 +15,7 @@ from __future__ import annotations
 from typing import Any
 import cv2
 import numpy as np
+from box_orientation import assess_box_pose, find_box_label
 
 
 CANONICAL_9_SPECS = [
@@ -554,11 +555,21 @@ def evaluate_parcels_three_stage(
     g_indices = [p["g_crop_idx"] for p in obj_plans]
     g_scores = analyzer.score_global_from_emb(all_emb[g_indices])
 
+    # Stage-2 damage classes do not encode which face the shipping label is on.
+    box_indices = [i for i, sc in enumerate(g_scores) if sc["parcel_kind"] == "box"]
+    pose_results: dict[int, tuple[str, str, dict]] = {}
+    for i in box_indices:
+        try:
+            plan = obj_plans[i]
+            pose_results[i] = assess_box_pose(plan["roi"], plan["pii_mask"], policy["box_orientation"])
+        except Exception as e:
+            pose_results[i] = ("ERROR", "unknown", {"reason": e.__class__.__name__})
+
     clip_w = float(l_cfg["clip_local_weight"])
     cv_w = float(l_cfg["cv_structural_weight"])
 
     enriched_objects: list[dict[str, Any]] = []
-    for p, g_sc in zip(obj_plans, g_scores):
+    for obj_i, (p, g_sc) in enumerate(zip(obj_plans, g_scores)):
         det = p["det"]
         kind = g_sc["parcel_kind"]  # 'box' or 'bag'
         p5 = g_sc["class_probs"]
@@ -568,6 +579,12 @@ def evaluate_parcels_three_stage(
         roi = p["roi"]
         vis_fg = p["vis_fg"]
         pii_mask = p["pii_mask"]
+        label_mask = np.zeros_like(pii_mask)
+        if kind == "box":
+            label_rect = find_box_label(roi, policy["box_orientation"])
+            if label_rect:
+                lx1, ly1, lx2, ly2 = label_rect
+                label_mask[ly1:ly2, lx1:lx2] = 1
         regions = p["regions"]
         loc_map = p["local_crop_indices"]
 
@@ -596,7 +613,8 @@ def evaluate_parcels_three_stage(
             reg = regions[ri]
             lx1, ly1, lx2, ly2 = reg["local_xyxy"]
             c_bgr = roi[ly1:ly2, lx1:lx2]
-            c_fg = vis_fg[ly1:ly2, lx1:lx2]
+            # Barcode/text on white paper is not a tear or cavity.
+            c_fg = vis_fg[ly1:ly2, lx1:lx2] & (label_mask[ly1:ly2, lx1:lx2] == 0)
             c_pii = pii_mask[ly1:ly2, lx1:lx2]
             cv_cues = compute_structural_cv_cues(c_bgr, c_fg, c_pii, kind, reg["role"])
 
@@ -624,6 +642,12 @@ def evaluate_parcels_three_stage(
                     0.72 * cv_cues["seam_gap_cue"] + 0.28 * clip_def if cv_cues["seam_gap_cue"] >= 0.52 else 0.0,
                 )
                 loc_score = round(min(0.99, float(loc_score)), 4)
+
+                # A clean local CLIP patch plus moderate CV edges usually
+                # describes tape, text or a box outline, not a torn surface.
+                # Preserve a very strong structural cavity as a defect cue.
+                if cl_probs.get("normal_clean_cardboard", 0.0) >= 0.80 and clip_def <= 0.12 and cv_max < 0.80:
+                    loc_score = min(loc_score, 0.33)
 
                 # 세부 손상 유형 및 표시 라벨 결정
                 tear_strength = p_tear + 0.65 * cv_cues["hole_tear_cue"]
@@ -774,6 +798,17 @@ def evaluate_parcels_three_stage(
                         reasons.append(f"불확실한 국소 변형 의심 영역 존재: {u_txt}")
                 for qf in quality_flags:
                     reasons.append(f"품질/가시성 제한으로 정상 확정 보류: {qf}")
+
+            pose_state, pose, pose_metrics = pose_results[obj_i]
+            if pose_state == "ERROR":
+                condition, cond_cls = "ERROR", "ORIENTATION_INFERENCE_ERROR"
+                reasons.append("상자 방향 분석 실패: 정상 판정 차단")
+            elif pose_state == "DEFECT":
+                condition, cond_cls = "DEFECT", "box_orientation"
+                reasons.append("상자 운송장 위치 불량: " + ("옆면 운송장" if pose == "side_label" else "윗면 운송장 미확인"))
+            elif pose_state != "UPRIGHT" and condition == "NORMAL":
+                condition, cond_cls = "REVIEW", "box_orientation"
+                reasons.append("상자 방향 확인 불가: 라벨이 보이더라도 정상 판정 보류")
         else:
             # 비닐 소포(Bag) 전용 판정 정책
             g_btear = p5["bag_tear"]
@@ -846,6 +881,9 @@ def evaluate_parcels_three_stage(
             "condition": condition,
             "condition_class": cond_cls,
             "predicted_class": cond_cls,
+            "orientation": pose if kind == "box" else "not_applicable",
+            "orientation_state": pose_state if kind == "box" else "not_applicable",
+            "orientation_metrics": pose_metrics if kind == "box" else {},
             "parcel_kind": kind,
             "condition_verified": False,
             "global_normal_score": round(g_norm, 4),
@@ -864,7 +902,7 @@ def evaluate_parcels_three_stage(
             "single_view_only": True,
             "single_view_notice": "단일 시점 영상 기준 판정 (비가시 뒷면·바닥면 상태 미포함)",
             "condition_source": "v3.1_global_local_hybrid_experimental",
-            "condition_error": None,
+            "condition_error": pose_metrics.get("reason") if kind == "box" and pose_state == "ERROR" else None,
             "robot_ready": False,
         })
 

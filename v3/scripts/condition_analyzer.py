@@ -60,6 +60,17 @@ def load_judgment_policy(policy_path: Path = POLICY_YAML) -> dict[str, Any]:
             "bag_tear_candidate_min": 0.28,
             "bag_global_strong_defect_min": 0.55,
         },
+        "box_orientation": {
+            "min_roi_side_px": 105,
+            "label_min_blue": 185,
+            "label_max_red_blue_delta": 22,
+            "min_label_area_ratio": 0.025,
+            "max_label_width_ratio": 0.80,
+            "min_label_side_px": 24,
+            "top_label_center_y_max": 0.43,
+            "side_label_center_y_min": 0.53,
+            "max_pii_ratio_for_missing_label": 0.03,
+        },
         "stage3_local": {
             "min_parcel_foreground_ratio": 0.40,
             "max_region_pii_mask_ratio": 0.30,

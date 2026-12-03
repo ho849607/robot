@@ -49,8 +49,9 @@ BOX_AI_CACHE_JSON = STATE_DIR / "box_ai_predictions.json"
 UPLOADED_BOXES_DIR = STATE_DIR / "uploaded_boxes"
 
 FIVE_CLASSES = ["bag_normal", "bag_tear", "box_normal", "box_dent", "box_tear"]
+REVIEW_CLASSES = FIVE_CLASSES + ["box_orientation"]
 NORMAL_CLASSES = {"bag_normal", "box_normal"}
-DEFECT_CLASSES = {"bag_tear", "box_dent", "box_tear"}
+DEFECT_CLASSES = {"bag_tear", "box_dent", "box_tear", "box_orientation"}
 
 BLUE = (255, 0, 0)
 YELLOW = (0, 255, 255)
@@ -308,33 +309,10 @@ class ParcelDetectorEngine:
         raw_boxes.sort(key=lambda item: (round(item[0] / 80.0), item[1]))
 
         objects = []
-        crops_for_stage2 = []
-        if analyzer is not None and raw_boxes:
-            for _, _, x1, y1, x2, y2, _, _ in raw_boxes:
-                ix1, iy1, ix2, iy2 = int(round(x1)), int(round(y1)), int(round(x2)), int(round(y2))
-                px, py = int((ix2 - ix1) * 0.04), int((iy2 - iy1) * 0.04)
-                crop = frame[max(0, iy1 - py):min(h, iy2 + py), max(0, ix1 - px):min(w, ix2 + px)]
-                crops_for_stage2.append(crop if crop.size > 0 else frame)
-            stage2_results = analyzer.classify_crops_batch(crops_for_stage2)
-        else:
-            stage2_results = []
-
         for idx, (cx, cy, x1, y1, x2, y2, name, score) in enumerate(raw_boxes):
             bbox = [round(x1, 1), round(y1, 1), round(x2, 1), round(y2, 1)]
-            extra_cond: dict[str, Any] = {}
             if analyzer is not None:
-                # analyzer 로드 실패/추론 예외 시에도 절대 NORMAL이나 무음 UNVERIFIED로 넘어가지 않고 ERROR 반환
-                c_res = stage2_results[idx]
-                cond = c_res["condition"]
-                out_cls = c_res["predicted_class"]
-                extra_cond = {
-                    "normal_prob": c_res["normal_prob"],
-                    "defect_prob": c_res["defect_prob"],
-                    "condition_confidence": c_res["condition_confidence"],
-                    "class_probs": c_res["class_probs"],
-                    "condition_source": c_res["condition_source"],
-                    "condition_error": c_res.get("error"),
-                }
+                cond, out_cls = "UNVERIFIED", "parcel"
             elif verified and name in NORMAL_CLASSES:
                 cond, out_cls = "NORMAL", name
             elif verified and name in DEFECT_CLASSES:
@@ -371,8 +349,10 @@ class ParcelDetectorEngine:
                 },
                 "condition": cond,
                 "robot_ready": False,
-                **extra_cond,
             })
+        if analyzer is not None and objects:
+            from local_damage_analyzer import evaluate_parcels_three_stage
+            objects = evaluate_parcels_three_stage(frame, objects, analyzer)
         infer_ms = (time.perf_counter() - t0) * 1000.0
         return objects, infer_ms
 
@@ -445,16 +425,16 @@ class ParcelDetectorEngine:
                 }
             if presence_prob >= 0.72:
                 from condition_analyzer import fallback_foreground_bbox
+                from local_damage_analyzer import evaluate_parcels_three_stage
                 fb_box = fallback_foreground_bbox(bgr)
-                c_res = analyzer.classify_crop(bgr, fb_box)
                 cx = round((fb_box[0] + fb_box[2]) / 2.0, 1)
                 cy = round((fb_box[1] + fb_box[3]) / 2.0, 1)
                 used_fallback = True
-                objects = [{
+                fallback_obj = {
                     "object_id": 0,
-                    "class": c_res["predicted_class"],
+                    "class": "parcel",
                     "detector_class": "parcel_closeup_fallback",
-                    "confidence": c_res["condition_confidence"],
+                    "confidence": round(presence_prob, 4),
                     "bbox": fb_box,
                     "center_x": cx,
                     "center_y": cy,
@@ -477,15 +457,10 @@ class ParcelDetectorEngine:
                         "y_mm": None,
                         "z_mm": None,
                     },
-                    "condition": c_res["condition"],
+                    "condition": "UNVERIFIED",
                     "robot_ready": False,
-                    "normal_prob": c_res["normal_prob"],
-                    "defect_prob": c_res["defect_prob"],
-                    "condition_confidence": c_res["condition_confidence"],
-                    "class_probs": c_res["class_probs"],
-                    "condition_source": c_res["condition_source"],
-                    "condition_error": c_res.get("error"),
-                }]
+                }
+                objects = evaluate_parcels_three_stage(bgr, [fallback_obj], analyzer, is_fallback_bbox=True)
 
         total_ms = round((time.perf_counter() - t0) * 1000.0, 2)
         if not objects:
@@ -851,6 +826,9 @@ class BoxReviewStore:
         if BOX_AI_CACHE_JSON.is_file():
             try:
                 self.ai_cache = json.loads(BOX_AI_CACHE_JSON.read_text(encoding="utf-8"))
+                # Old cache has no pose result and must never yield NORMAL.
+                self.ai_cache = {uid: result for uid, result in self.ai_cache.items()
+                                 if result.get("policy_version") == "orientation-v1"}
             except Exception:
                 self.ai_cache = {}
         self._load()
@@ -867,9 +845,12 @@ class BoxReviewStore:
             item["ai_normal_prob"] = ai.get("normal_prob", 0.0)
             item["ai_defect_prob"] = ai.get("defect_prob", 0.0)
             item["ai_class_probs"] = ai.get("class_probs", {})
+            item["ai_orientation"] = ai.get("orientation", "unknown")
             item["suggested_candidate"] = item["ai_class"]
             if item["ai_condition"] == "DEFECT":
                 item["candidate_reason"] = (
+                    "상자 운송장 위치 불량(옆면 운송장 또는 윗면 운송장 미확인) — 직접 확인 후 확정하세요."
+                    if item["ai_class"] == "box_orientation" else
                     f"AI 외관 분석 결과 불량 의심({item['ai_class']}, 불량확률 {item['ai_defect_prob']*100:.1f}%) — "
                     "모서리 눌림/찢어짐 부위를 확인 후 확정하세요."
                 )
@@ -929,7 +910,7 @@ class BoxReviewStore:
 
                 dec = saved.get(uid, {})
                 confirmed_cls = dec.get("confirmed_class")
-                status = "HUMAN_CONFIRMED" if confirmed_cls in FIVE_CLASSES else "REVIEW"
+                status = "HUMAN_CONFIRMED" if confirmed_cls in REVIEW_CLASSES else "REVIEW"
 
                 item = {
                     "uid": uid,
@@ -945,7 +926,7 @@ class BoxReviewStore:
                     "candidate_tier": cand_tier,
                     "candidate_reason": cand_reason,
                     "review_status": status,
-                    "confirmed_class": confirmed_cls if confirmed_cls in FIVE_CLASSES else None,
+                    "confirmed_class": confirmed_cls if confirmed_cls in REVIEW_CLASSES else None,
                     "reviewer": dec.get("reviewer", ""),
                     "notes": dec.get("notes", ""),
                     "updated_at": dec.get("updated_at"),
@@ -964,8 +945,8 @@ class BoxReviewStore:
                 confirmed_cls = dec.get("confirmed_class")
                 item = {
                     **up,
-                    "review_status": "HUMAN_CONFIRMED" if confirmed_cls in FIVE_CLASSES else "REVIEW",
-                    "confirmed_class": confirmed_cls if confirmed_cls in FIVE_CLASSES else None,
+                    "review_status": "HUMAN_CONFIRMED" if confirmed_cls in REVIEW_CLASSES else "REVIEW",
+                    "confirmed_class": confirmed_cls if confirmed_cls in REVIEW_CLASSES else None,
                     "reviewer": dec.get("reviewer", ""),
                     "notes": dec.get("notes", ""),
                     "updated_at": dec.get("updated_at"),
@@ -989,43 +970,31 @@ class BoxReviewStore:
         if not targets:
             return self.summary()
 
-        batch_size = 24
+        from local_damage_analyzer import evaluate_parcels_three_stage
         now_iso = datetime.now().isoformat(timespec="seconds")
-        for s in range(0, len(targets), batch_size):
-            chunk = targets[s:s + batch_size]
-            crops = []
-            valid_its = []
-            for it in chunk:
-                uid = it["uid"]
-                if it.get("custom_upload"):
-                    img_p = UPLOADED_BOXES_DIR / f"{uid}.jpg"
-                else:
-                    conv_p = V2_DIR / "converted" / f"{uid}.jpg"
-                    img_p = conv_p if conv_p.is_file() else (V2_DIR / "masked" / f"{uid}.jpg")
-                bgr = imread_safe(img_p)
-                if bgr is None:
-                    continue
-                h, w = bgr.shape[:2]
-                x1, y1, x2, y2 = [int(round(v)) for v in it["bbox_xyxy"]]
-                px, py = int((x2 - x1) * 0.04), int((y2 - y1) * 0.04)
-                crop = bgr[max(0, y1 - py):min(h, y2 + py), max(0, x1 - px):min(w, x2 + px)]
-                crops.append(crop if crop.size > 0 else bgr)
-                valid_its.append(it)
-
-            if not crops:
+        for it in targets:
+            uid = it["uid"]
+            if it.get("custom_upload"):
+                img_p = UPLOADED_BOXES_DIR / f"{uid}.jpg"
+            else:
+                conv_p = V2_DIR / "converted" / f"{uid}.jpg"
+                img_p = conv_p if conv_p.is_file() else (V2_DIR / "masked" / f"{uid}.jpg")
+            bgr = imread_safe(img_p)
+            if bgr is None:
                 continue
-            batch_res = analyzer.classify_crops_batch(crops)
-            for it, c_res in zip(valid_its, batch_res):
-                self.ai_cache[it["uid"]] = {
-                    "condition": c_res["condition"],
-                    "predicted_class": c_res["predicted_class"],
-                    "normal_prob": c_res["normal_prob"],
-                    "defect_prob": c_res["defect_prob"],
-                    "class_probs": c_res["class_probs"],
-                    "inferred_at": now_iso,
-                    "device": str(analyzer.device),
-                }
-                self._apply_ai_fields(it)
+            c_res = evaluate_parcels_three_stage(bgr, [{"bbox": it["bbox_xyxy"], "class": "parcel"}], analyzer)[0]
+            self.ai_cache[uid] = {
+                "condition": c_res["condition"],
+                "predicted_class": c_res["condition_class"],
+                "normal_prob": c_res.get("normal_prob", 0.0),
+                "defect_prob": c_res.get("defect_prob", 0.0),
+                "class_probs": c_res.get("class_probs", {}),
+                "orientation": c_res.get("orientation", "unknown"),
+                "policy_version": "orientation-v1",
+                "inferred_at": now_iso,
+                "device": str(analyzer.device),
+            }
+            self._apply_ai_fields(it)
 
         with self._lock:
             self._save_ai_cache()
@@ -1060,7 +1029,7 @@ class BoxReviewStore:
         if res["objects"]:
             obj = res["objects"][0]
             cond = obj["condition"]
-            pcls = obj["class"]
+            pcls = obj.get("condition_class", obj["class"])
             bbox = obj["bbox"]
             n_prob = obj.get("normal_prob", 0.0)
             d_prob = obj.get("defect_prob", 0.0)
@@ -1086,6 +1055,8 @@ class BoxReviewStore:
                 "normal_prob": n_prob,
                 "defect_prob": d_prob,
                 "class_probs": c_probs,
+                "orientation": obj.get("orientation", "unknown") if res["objects"] else "unknown",
+                "policy_version": "orientation-v1",
                 "inferred_at": datetime.now().isoformat(timespec="seconds"),
                 "device": str(self.engine.device),
             }
@@ -1159,7 +1130,7 @@ class BoxReviewStore:
             if selected_class in (None, "", "REVIEW"):
                 it["confirmed_class"] = None
                 it["review_status"] = "REVIEW"
-            elif selected_class in FIVE_CLASSES:
+            elif selected_class in REVIEW_CLASSES:
                 it["confirmed_class"] = selected_class
                 it["review_status"] = "HUMAN_CONFIRMED"
             else:
@@ -1186,6 +1157,7 @@ class BoxReviewStore:
                 "ai_class_counts": dict(ai_classes),
                 "candidate_tiers": dict(tiers),
                 "confirmed_by_class_in_new_141": {c: confirmed[c] for c in FIVE_CLASSES},
+                "confirmed_orientation_count": confirmed["box_orientation"],
                 "project_wide_confirmed_5class_counts": dataset_totals,
-                "supported_classes": FIVE_CLASSES,
+                "supported_classes": REVIEW_CLASSES,
             }

@@ -235,7 +235,7 @@ def main():
     results["box_review_labeling"] = {
         "status": "PASS" if (
             s0["total_new_box_images"] == 141
-            and len(s0["supported_classes"]) == 5
+            and len(s0["supported_classes"]) == 6  # 5 damage classes + box orientation
             and s0["box_normal_candidates_count"] > 0
             and s1["confirmed_by_class_in_new_141"]["box_normal"] == s0["confirmed_by_class_in_new_141"]["box_normal"] + 1
             and s2["human_confirmed_count"] == s0["human_confirmed_count"]

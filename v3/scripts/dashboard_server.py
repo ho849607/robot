@@ -225,7 +225,7 @@ pre{background:#070b14;border:1px solid var(--border);border-radius:8px;padding:
         <div>
           <strong style="font-size:15px">📦 골판지 상자 AI 정상·불량 판별 및 데이터 검토 대시보드</strong>
           <div style="font-size:12px;color:var(--muted);margin-top:3px">
-            AI가 모든 상자 사진을 분석해 <b>정상(<code>box_normal</code> 초록)</b> / <b>불량 의심(<code>box_dent</code>·<code>box_tear</code> 빨강)</b> / <b>경계(<code>REVIEW</code> 노랑)</b>를 판별합니다. 새 상자 사진을 여러 장 추가해 일괄 판별할 수도 있습니다.
+            AI가 상자의 파손과 놓인 방향을 분석해 <b>정상(초록)</b> / <b>파손·방향 불량(빨강)</b> / <b>확인 필요(노랑)</b>를 판별합니다. 방향 판단은 실험용이며 실제 촬영 예시로 검증이 필요합니다.
           </div>
         </div>
         <div style="display:flex;gap:8px;flex-wrap:wrap">
@@ -284,6 +284,7 @@ pre{background:#070b14;border:1px solid var(--border);border-radius:8px;padding:
           <button class="cls-btn" id="cbtn_box_normal" onclick="saveDecision('box_normal')">2: box_normal<br><small style="color:var(--muted)">정상 골판지 상자</small></button>
           <button class="cls-btn" id="cbtn_box_dent" onclick="saveDecision('box_dent')">3: box_dent<br><small style="color:var(--muted)">상자 찌그러짐</small></button>
           <button class="cls-btn" id="cbtn_box_tear" onclick="saveDecision('box_tear')">4: box_tear<br><small style="color:var(--muted)">상자 찢어짐</small></button>
+          <button class="cls-btn" id="cbtn_box_orientation" onclick="saveDecision('box_orientation')">box_orientation<br><small style="color:var(--muted)">운송장이 윗면에 없음</small></button>
           <button class="cls-btn" id="cbtn_bag_normal" onclick="saveDecision('bag_normal')">0: bag_normal<br><small style="color:var(--muted)">정상 비닐 소포</small></button>
           <button class="cls-btn" id="cbtn_bag_tear" onclick="saveDecision('bag_tear')">1: bag_tear<br><small style="color:var(--muted)">비닐 찢어짐</small></button>
           <button class="cls-btn" id="cbtn_REVIEW" onclick="saveDecision('REVIEW')">⚠ REVIEW 유지<br><small style="color:var(--muted)">판정 보류 / 초기화</small></button>
@@ -485,7 +486,7 @@ async function handlePhotoFiles(files){
     vb.innerHTML = `<b style="font-size:15px">⚠️ 검출된 택배/상자 없음 (REVIEW · 빈 배경)</b> — 택배 존재 확률 ${(d.parcel_presence_prob*100).toFixed(1)}%로 정상 판정을 차단했습니다.`;
   } else if(pStatus === 'DEFECT'){
     vb.className = 'alert err';
-    vb.innerHTML = `<b style="font-size:15px">🚨 불량(파손) 의심 감지 (DEFECT)</b> — 빨간색 박스 영역의 찢어짐/찌그러짐 징후가 높습니다. (실험용 보조 판별)`;
+    vb.innerHTML = `<b style="font-size:15px">🚨 불량 감지 (DEFECT)</b> — 외관 손상 또는 운송장 위치 불량이 감지되었습니다. 사진 아래 판정 근거를 확인하세요. (실험용 보조 판별)`;
   } else if(pStatus === 'NORMAL'){
     vb.className = 'alert info';
     vb.style.borderColor = '#10b981';
@@ -520,12 +521,14 @@ async function handlePhotoFiles(files){
     }).join('');
     return `<div style="background:var(--panel2);padding:12px;border-radius:10px;border:1px solid var(--border);margin-bottom:10px">
       <div style="display:flex;justify-content:space-between;margin-bottom:8px">
-        <b>객체 #${o.object_id}: <code>${o.class}</code> (${o.condition})</b>
+        <b>객체 #${o.object_id}: <code>${o.condition_class || o.class}</code> (${o.condition})</b>
         <span>중심: <b>(${o.center_x}, ${o.center_y}) px</b></span>
       </div>
       <div style="font-size:12px;color:var(--muted);margin-bottom:8px">
-        정상 합산 확률: <b style="color:#34d399">${((o.normal_prob||0)*100).toFixed(1)}%</b> |
-        불량 합산 확률: <b style="color:#fca5a5">${((o.defect_prob||0)*100).toFixed(1)}%</b>
+        정상 외관 점수: <b style="color:#34d399">${((o.normal_prob||0)*100).toFixed(1)}%</b> |
+        파손 외관 점수: <b style="color:#fca5a5">${((o.defect_prob||0)*100).toFixed(1)}%</b> |
+        운송장 위치: <b>${o.orientation || '확인 불가'}</b><br>
+        판정 근거: ${(o.decision_reasons || []).join(' / ')}
       </div>
       ${bars}
     </div>`;
@@ -618,10 +621,10 @@ function renderRevList(){
   box.innerHTML = filteredRev.map((it, idx) => {
     let b = '';
     if(it.confirmed_class){
-      const isDef = ['bag_tear','box_dent','box_tear'].includes(it.confirmed_class);
+      const isDef = ['bag_tear','box_dent','box_tear','box_orientation'].includes(it.confirmed_class);
       b = `<span class="badge-sm ${isDef?'b-def':'b-done'}">확정: ${it.confirmed_class}</span>`;
     } else if(it.ai_condition === 'DEFECT'){
-      b = `<span class="badge-sm b-def">🚨 불량의심: ${it.ai_class} (${((it.ai_defect_prob||0)*100).toFixed(0)}%)</span>`;
+      b = `<span class="badge-sm b-def">🚨 불량의심: ${it.ai_class}${it.ai_class==='box_orientation' ? '' : ` (${((it.ai_defect_prob||0)*100).toFixed(0)}%)`}</span>`;
     } else if(it.ai_condition === 'NORMAL'){
       b = `<span class="badge-sm b-done">✅ 정상: ${it.ai_class} (${((it.ai_normal_prob||0)*100).toFixed(0)}%)</span>`;
     } else {
@@ -671,7 +674,7 @@ function renderCurrentRev(){
     cb.style.borderColor = '#ef4444';
     cb.style.background = 'rgba(239,68,68,.16)';
     cb.style.color = '#fecaca';
-    cb.innerHTML = `<b>🚨 AI 판정: 불량 의심 (<code>${it.ai_class}</code> · 불량 ${(it.ai_defect_prob*100).toFixed(1)}%)</b><br>${it.candidate_reason}`;
+    cb.innerHTML = `<b>🚨 AI 판정: 불량 의심 (<code>${it.ai_class}</code>${it.ai_class==='box_orientation' ? '' : ` · 파손 ${(it.ai_defect_prob*100).toFixed(1)}%`})</b><br>${it.candidate_reason}`;
   } else if(it.ai_condition === 'NORMAL'){
     cb.className = 'alert info';
     cb.style.borderColor = '#10b981';
@@ -704,11 +707,11 @@ function renderCurrentRev(){
     </div>`;
   }).join('');
 
-  const recCls = it.ai_class && it.ai_class !== 'REVIEW' ? it.ai_class : 'box_normal';
+  const recCls = (it.ai_condition === 'NORMAL' || it.ai_condition === 'DEFECT') ? it.ai_class : 'REVIEW';
   document.getElementById('btnAcceptAi').textContent = `🤖 AI 판정(${recCls})으로 즉시 확정 후 다음 ▶`;
   document.getElementById('inpNotes').value = it.notes || '';
 
-  for(const k of ['box_normal','box_dent','box_tear','bag_normal','bag_tear','REVIEW']){
+  for(const k of ['box_normal','box_dent','box_tear','box_orientation','bag_normal','bag_tear','REVIEW']){
     const btn = document.getElementById('cbtn_' + k);
     btn.classList.toggle('rec', recCls === k && !it.confirmed_class);
     const active = (k==='REVIEW' && !it.confirmed_class) || (it.confirmed_class === k);
@@ -716,7 +719,7 @@ function renderCurrentRev(){
   }
   document.getElementById('revMetaBox').innerHTML = `
     • 사람 확정 상태: <b>${it.review_status}</b> (확정값: <code>${it.confirmed_class || '미확정'}</code>)<br>
-    • AI 정상/불량 확률: 정상 <b>${it.ai_normal_prob!==null?((it.ai_normal_prob*100).toFixed(1)+'%'):'-'}</b> / 불량 <b>${it.ai_defect_prob!==null?((it.ai_defect_prob*100).toFixed(1)+'%'):'-'}</b><br>
+    • AI 외관 점수: 정상 <b>${it.ai_normal_prob!==null?((it.ai_normal_prob*100).toFixed(1)+'%'):'-'}</b> / 파손 <b>${it.ai_defect_prob!==null?((it.ai_defect_prob*100).toFixed(1)+'%'):'-'}</b> | 방향: <b>${it.ai_orientation || 'unknown'}</b><br>
     • 마스킹 중첩률: ${(it.mask_overlap_ratio*100).toFixed(1)}% | 선명도(Blur): ${it.blur_score.toFixed(1)}
   `;
   renderRevImage();
@@ -725,7 +728,7 @@ function renderCurrentRev(){
 async function acceptAiDecision(){
   if(!filteredRev.length) return;
   const it = filteredRev[revIdx];
-  const cls = (it.ai_class && it.ai_class !== 'REVIEW') ? it.ai_class : 'box_normal';
+  const cls = (it.ai_condition === 'NORMAL' || it.ai_condition === 'DEFECT') ? it.ai_class : 'REVIEW';
   await saveDecision(cls);
   if(revIdx < filteredRev.length - 1) stepRev(1);
 }

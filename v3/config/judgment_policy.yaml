@@ -39,6 +39,18 @@ stage2_global:
   bag_tear_candidate_min: 0.28
   bag_global_strong_defect_min: 0.55
 
+box_orientation:
+  # Overhead camera, label must be on the top face. Tune with more real samples.
+  min_roi_side_px: 105
+  label_min_blue: 185
+  label_max_red_blue_delta: 22
+  min_label_area_ratio: 0.025
+  max_label_width_ratio: 0.80
+  min_label_side_px: 24
+  top_label_center_y_max: 0.43
+  side_label_center_y_min: 0.53
+  max_pii_ratio_for_missing_label: 0.03
+
 stage3_local:
   # 영역 가시성 필터 (배경 전용 crop 및 마스킹 영역 제외)
   min_parcel_foreground_ratio: 0.40
