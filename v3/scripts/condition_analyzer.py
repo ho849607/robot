@@ -329,6 +329,15 @@ class ParcelConditionAnalyzer:
             "bag_tear_damage": x["class_probs"]["bag_tear"],
         } for x in g]
 
+    def score_presence_from_emb(self, emb: torch.Tensor) -> list[float]:
+        """Reuse global image embeddings to reject non-parcel detections."""
+        if self._pres_emb is None or "empty_background" not in self._pres_keys:
+            raise RuntimeError("PARCEL_PRESENCE_HEAD_UNAVAILABLE")
+        negatives = self._pres_keys.index("empty_background")
+        with torch.no_grad():
+            probs = (100.0 * emb @ self._pres_emb.T).softmax(dim=-1)
+            return (1.0 - probs[:, negatives]).cpu().tolist()
+
     def check_parcel_presence(self, bgr_frame: np.ndarray) -> float:
         """전체 이미지에 실제 택배(상자/비닐)가 존재하는지 확률(0~1) 반환. 실패 시 0.0 반환."""
         if not self.available or self.visual is None or self._pres_emb is None:
