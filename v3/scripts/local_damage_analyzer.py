@@ -799,14 +799,21 @@ def evaluate_parcels_three_stage(
                 for qf in quality_flags:
                     reasons.append(f"품질/가시성 제한으로 정상 확정 보류: {qf}")
 
+            appearance_condition, appearance_class = condition, cond_cls
             pose_state, pose, pose_metrics = pose_results[obj_i]
+            if pose == "top_label_not_visible" and quality_flags:
+                pose_state, pose = "REVIEW", "unknown"
+                pose_metrics = {"reason": "insufficient_visibility"}
+            if not policy["box_orientation"].get("enabled", True):
+                pose_state, pose, pose_metrics = "NOT_APPLICABLE", "not_applicable", {}
             if pose_state == "ERROR":
                 condition, cond_cls = "ERROR", "ORIENTATION_INFERENCE_ERROR"
                 reasons.append("상자 방향 분석 실패: 정상 판정 차단")
             elif pose_state == "DEFECT":
-                condition, cond_cls = "DEFECT", "box_orientation"
+                if condition != "DEFECT":
+                    condition, cond_cls = "DEFECT", "box_orientation"
                 reasons.append("상자 운송장 위치 불량: " + ("옆면 운송장" if pose == "side_label" else "윗면 운송장 미확인"))
-            elif pose_state != "UPRIGHT" and condition == "NORMAL":
+            elif pose_state not in ("UPRIGHT", "NOT_APPLICABLE") and condition == "NORMAL":
                 condition, cond_cls = "REVIEW", "box_orientation"
                 reasons.append("상자 방향 확인 불가: 라벨이 보이더라도 정상 판정 보류")
         else:
@@ -842,6 +849,14 @@ def evaluate_parcels_three_stage(
                     reasons.append(f"전역 비닐 정상 점수 경계({g_norm:.2f})")
                 for qf in quality_flags:
                     reasons.append(f"품질/가시성 제한: {qf}")
+
+        if kind != "box":
+            appearance_condition, appearance_class = condition, cond_cls
+        defect_reasons = []
+        if appearance_condition == "DEFECT":
+            defect_reasons.append(appearance_class)
+        if kind == "box" and pose_state == "DEFECT":
+            defect_reasons.append("box_orientation")
 
         # 대시보드/시각화용 경량화된 영역 요약 리스트
         region_summaries = []
@@ -881,6 +896,9 @@ def evaluate_parcels_three_stage(
             "condition": condition,
             "condition_class": cond_cls,
             "predicted_class": cond_cls,
+            "appearance_condition": appearance_condition,
+            "appearance_class": appearance_class,
+            "defect_reasons": defect_reasons,
             "orientation": pose if kind == "box" else "not_applicable",
             "orientation_state": pose_state if kind == "box" else "not_applicable",
             "orientation_metrics": pose_metrics if kind == "box" else {},
