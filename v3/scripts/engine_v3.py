@@ -252,7 +252,7 @@ class ParcelDetectorEngine:
         return kept
 
     def infer_frame(self, frame: np.ndarray, conf: float = 0.25, imgsz: int = 640,
-                    wide_tiling: bool = True, condition_mode: str = "unverified_only", fast_live: bool = False) -> tuple[list[dict], float]:
+                    wide_tiling: bool = True, condition_mode: str = "unverified_only", fast_live: bool = False, retry_center: bool = False) -> tuple[list[dict], float]:
         if self.model is None:
             raise RuntimeError(self.model_status.get("error") or "MODEL_NOT_LOADED")
         h, w = frame.shape[:2]
@@ -297,6 +297,20 @@ class ParcelDetectorEngine:
                 for b in res.boxes
             ]
 
+        # Retry a central crop only on demand after empty full-frame detection.
+        if fast_live and retry_center and not merged and min(h, w) >= 320:
+            side = int(min(h, w) * 0.70)
+            ox, oy = (w - side) // 2, (h - side) // 2
+            crop = cv2.resize(frame[oy:oy + side, ox:ox + side], (imgsz, imgsz), interpolation=cv2.INTER_LINEAR)
+            with self._infer_lock:
+                res = self.model.predict(crop, conf=conf, imgsz=imgsz, device=self.device, verbose=False)[0]
+            scale = side / float(imgsz)
+            for b in res.boxes:
+                x1, y1, x2, y2 = (float(v) * scale for v in b.xyxy[0])
+                merged.append(([max(float(ox), ox + x1), max(float(oy), oy + y1),
+                                min(float(ox + side), ox + x2), min(float(oy + side), oy + y2)],
+                               str(res.names[int(b.cls)]), float(b.conf)))
+
         verified = is_condition_model_verified()
         analyzer = self._ensure_condition_analyzer() if condition_mode == "ai_clip" else None
 
@@ -310,6 +324,8 @@ class ParcelDetectorEngine:
 
         objects = []
         for idx, (cx, cy, x1, y1, x2, y2, name, score) in enumerate(raw_boxes):
+            if x2 <= x1 or y2 <= y1:
+                continue
             bbox = [round(x1, 1), round(y1, 1), round(x2, 1), round(y2, 1)]
             if analyzer is not None:
                 cond, out_cls = "UNVERIFIED", "parcel"
@@ -353,6 +369,12 @@ class ParcelDetectorEngine:
         if analyzer is not None and objects:
             from local_damage_analyzer import evaluate_parcels_three_stage
             objects = evaluate_parcels_three_stage(frame, objects, analyzer, fast_live=fast_live)
+            if fast_live:
+                for obj in objects:
+                    # Low detector confidence may find a small object, but is not sufficient for a normal verdict.
+                    if obj["confidence"] < 0.25 and obj["condition"] == "NORMAL":
+                        obj["condition"] = "REVIEW"
+                        obj.setdefault("decision_reasons", []).append("Low detector confidence: normal verdict held")
         infer_ms = (time.perf_counter() - t0) * 1000.0
         return objects, infer_ms
 
@@ -582,7 +604,8 @@ class RealtimeStreamController:
         self._analysis_regions = []
         self.state = "STOPPED"  # STOPPED | RUNNING | PAUSED | ERROR
         self.source_spec = "camera:0"
-        self.conf = 0.25
+        self.conf = 0.15
+        self.mirror_camera = True
         self.condition_mode = "ai_clip"  # "ai_clip" (실시간 정상/불량 AI 판별) | "unverified_only" (보수 모드)
         self.loop_video = True
         self.camera_status: dict[str, Any] = {
@@ -667,7 +690,7 @@ class RealtimeStreamController:
                             max_confidence=0.0, mean_confidence=0.0, analysis_error=None)
 
     def start(self, source_spec: str | None = None, conf: float | None = None,
-              condition_mode: str | None = None) -> dict:
+              condition_mode: str | None = None, mirror_camera: bool | None = None) -> dict:
         # Serialize start/stop; never reuse the stop event of a previous capture.
         with self._control_lock:
             self._stop_capture()
@@ -677,6 +700,8 @@ class RealtimeStreamController:
                 self.source_spec = source_spec
             if conf is not None:
                 self.conf = max(0.05, min(0.95, float(conf)))
+            if mirror_camera is not None:
+                self.mirror_camera = bool(mirror_camera)
             if condition_mode in ("ai_clip", "unverified_only"):
                 self.condition_mode = condition_mode
             event = threading.Event()
@@ -732,6 +757,22 @@ class RealtimeStreamController:
         return buf.tobytes() if ok else b""
 
     @staticmethod
+    def _mirror_for_display(frame, objects):
+        """Mirror only display geometry; original pixel/robot contract is unchanged."""
+        w = frame.shape[1]
+        def flip_box(b):
+            return [w - b[2], b[1], w - b[0], b[3]]
+        display = []
+        for obj in objects:
+            out = dict(obj)
+            out["bbox"] = flip_box(obj["bbox"])
+            out["center_x"] = w - obj["center_x"]
+            for key in ("damage_regions", "analyzed_regions", "uncertain_regions"):
+                out[key] = [{**reg, "bbox": flip_box(reg["bbox"])} for reg in obj.get(key) or []]
+            display.append(out)
+        return cv2.flip(frame, 1), display
+
+    @staticmethod
     def _scene_signature(frame):
         # Comparison is only for display, never classification.
         return cv2.resize(cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY), (160, 90), interpolation=cv2.INTER_AREA)
@@ -741,7 +782,7 @@ class RealtimeStreamController:
         if previous is None or current.shape != previous.shape:
             return False
         delta = cv2.absdiff(current, previous)
-        if float(delta.mean()) > 4.0 or float(np.mean(delta > 18)) > 0.035:
+        if not regions and (float(delta.mean()) > 4.0 or float(np.mean(delta > 18)) > 0.035):
             return False
         for x1, y1, x2, y2 in regions:
             d = delta[y1:y2, x1:x2]
@@ -769,9 +810,13 @@ class RealtimeStreamController:
                 self.state = "RUNNING"
                 self.camera_status.update(state="CONNECTED", source=spec, width=w0, height=h0, error=None)
 
+            mirrored = spec.startswith("camera:") and self.mirror_camera
+
             def analyze_latest():
                 last_seq = -1
                 last_done = None
+                last_retry = 0.0
+                last_empty = True
                 while not event.is_set():
                     if not wake.wait(0.1):
                         continue
@@ -791,9 +836,14 @@ class RealtimeStreamController:
                         frame = sample["frame"]
                         err = None
                         try:
+                            retry = last_empty and time.monotonic() - last_retry >= 0.40
+                            if retry:
+                                last_retry = time.monotonic()
                             objects, infer_ms = self.engine.infer_frame(
-                                frame, conf=sample["conf"], condition_mode=sample["mode"], fast_live=True)
-                            vis = self.engine.render_frame(frame, objects, 0.0, infer_ms,
+                                frame, conf=sample["conf"], condition_mode=sample["mode"], fast_live=True, retry_center=retry)
+                            last_empty = not objects
+                            display_frame, display_objects = self._mirror_for_display(frame, objects) if mirrored else (frame, objects)
+                            vis = self.engine.render_frame(display_frame, display_objects, 0.0, infer_ms,
                                                            "ANALYZED FRAME", stream_state="RESULT")
                             jpg = self._preview_jpeg(vis)
                             if not jpg:
@@ -867,13 +917,16 @@ class RealtimeStreamController:
                         regions = list(self._analysis_regions)
                         age = tick - self.analysis_capture_time if self.analysis_capture_time is not None else float("inf")
                         result_ok = self.analysis_state == "RESULT"
+                        has_objects = bool(self.latest_objects)
+                        analysis_error = self.analysis_state == "ERROR"
                     # Show the exact inspected image. Changes in scene return to live pending video.
-                    matched = result_ok and age <= 2.0 and self._scene_matches(signature, previous, regions)
+                    matched = result_ok and has_objects and 0 <= age <= 2.0 and self._scene_matches(signature, previous, regions)
                     if matched:
                         jpg = analyzed
                     else:
-                        preview = frame.copy()
-                        cv2.putText(preview, "LIVE - ANALYZING / WAIT FOR RESULT", (12, 30),
+                        preview = cv2.flip(frame, 1) if mirrored else frame.copy()
+                        msg = "ANALYSIS ERROR" if analysis_error else ("NO PARCEL DETECTED" if result_ok and not has_objects and age <= 2.0 else "LIVE - ANALYZING")
+                        cv2.putText(preview, msg, (12, 30),
                                     cv2.FONT_HERSHEY_SIMPLEX, 0.75, YELLOW, 2, cv2.LINE_AA)
                         jpg = self._preview_jpeg(preview)
                     now = time.perf_counter()
@@ -934,6 +987,7 @@ class RealtimeStreamController:
                 "analysis_sequence": self.analysis_sequence,
                 "analysis_age_ms": round((time.perf_counter() - self.analysis_capture_time) * 1000.0) if self.analysis_capture_time is not None else None,
                 "objects_are_last_analyzed_frame": True,
+                "display_mirrored": self.source_spec.startswith("camera:") and self.mirror_camera,
                 "coordinate_systems": {
                     "camera_frame": {
                         "coordinate_system": "image_pixel",
