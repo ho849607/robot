@@ -558,6 +558,7 @@ def evaluate_parcels_three_stage(
     # 전역 임베딩 일괄 점수화
     g_indices = [p["g_crop_idx"] for p in obj_plans]
     g_scores = analyzer.score_global_from_emb(all_emb[g_indices])
+    presence_scores = analyzer.score_presence_from_emb(all_emb[g_indices]) if fast_live else [None] * len(g_indices)
 
     # Stage-2 damage classes do not encode which face the shipping label is on.
     box_indices = [i for i, sc in enumerate(g_scores) if sc["parcel_kind"] == "box"]
@@ -575,6 +576,9 @@ def evaluate_parcels_three_stage(
     enriched_objects: list[dict[str, Any]] = []
     for obj_i, (p, g_sc) in enumerate(zip(obj_plans, g_scores)):
         det = p["det"]
+        presence = presence_scores[obj_i]
+        if fast_live and (presence is None or not np.isfinite(presence) or presence < 0.80):
+            continue
         kind = g_sc["parcel_kind"]  # 'box' or 'bag'
         p5 = g_sc["class_probs"]
         g_norm = g_sc["global_normal_score"]
@@ -909,6 +913,7 @@ def evaluate_parcels_three_stage(
             "parcel_kind": kind,
             "condition_verified": False,
             "inspection_profile": "live_9_regions" if fast_live else "full_regions",
+            "parcel_presence_score": float(presence) if presence is not None else None,
             "global_normal_score": round(g_norm, 4),
             "global_defect_score": round(g_def, 4),
             "local_defect_score": round(max_local_defect, 4),
