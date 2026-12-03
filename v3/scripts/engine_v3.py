@@ -603,6 +603,7 @@ class RealtimeStreamController:
         self._live_review = []
         self._live_review_revision = 0
         self._live_review_signatures = {}
+        self._live_review_pending = {}
         self.analysis_capture_time = None
         self._analysis_signature = None
         self._analysis_regions = []
@@ -689,6 +690,7 @@ class RealtimeStreamController:
         self._analysis_signature = None
         self._analysis_regions = []
         self._live_review_signatures.clear()
+        self._live_review_pending.clear()
         self.analysis_sequence += 1
         self.analysis_jpeg = make_placeholder_jpeg(state, "No current inspection result.")
         self.metrics.update(inference_ms=0.0, analysis_fps=0.0, parcel_count=0, displaying_analyzed_frame=False,
@@ -802,9 +804,14 @@ class RealtimeStreamController:
             identity = (obj.get("condition"), obj.get("condition_class"), tuple(obj.get("defect_reasons") or []))
             old = self._live_review_signatures.get(oid)
             now = time.monotonic()
-            if old and old[0] == identity:
-                if now - old[2] < 1.0 or float(cv2.absdiff(sig, old[1]).mean()) < 9.0:
-                    continue
+            pending = self._live_review_pending.get(oid)
+            # Two consecutive consistent detections before creating an inspection entry.
+            if not pending or pending[0] != identity or float(cv2.absdiff(sig, pending[1]).mean()) >= 12.0:
+                self._live_review_pending[oid] = (identity, sig, 1)
+                continue
+            self._live_review_pending[oid] = (identity, sig, pending[2] + 1)
+            if old and (now - old[2] < 1.0 or (old[0] == identity and float(cv2.absdiff(sig, old[1]).mean()) < 9.0)):
+                continue
             # Crop to parcel and draw only on the exact inspected pixels.
             for reg in obj.get("analyzed_regions") or []:
                 if reg.get("status") not in ("NORMAL_REGION", "UNCERTAIN"):
@@ -834,9 +841,17 @@ class RealtimeStreamController:
             })
             del self._live_review[12:]
             self._live_review_signatures[oid] = (identity, sig, now)
-        for oid in list(self._live_review_signatures):
-            if oid not in present_ids:
-                del self._live_review_signatures[oid]
+        for state in (self._live_review_signatures, self._live_review_pending):
+            for oid in list(state):
+                if oid not in present_ids:
+                    del state[oid]
+
+    def clear_live_review(self):
+        with self._lock:
+            self._live_review.clear()
+            self._live_review_signatures.clear()
+            self._live_review_pending.clear()
+            self._live_review_revision += 1
 
     def get_live_review(self, after=-1):
         with self._lock:
