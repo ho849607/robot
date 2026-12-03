@@ -77,6 +77,13 @@ class RealtimeTests(unittest.TestCase):
         self.assertGreater(self.engine.samples[1] - self.engine.samples[0], 1)
         self.wait_for(lambda: self.ctrl.get_payload()["analysis_state"] == "RESULT")
 
+    def test_scene_change_suppresses_previous_inspection(self):
+        previous = np.full((90, 160), 100, dtype=np.uint8)
+        current = previous.copy()
+        self.assertTrue(self.ctrl._scene_matches(current, previous, [(30, 20, 80, 70)]))
+        current[25:45, 35:55] = 150
+        self.assertFalse(self.ctrl._scene_matches(current, previous, [(30, 20, 80, 70)]))
+
     def test_pause_discards_inflight_result(self):
         self.ctrl.start()
         self.assertTrue(self.engine.entered.wait(3))
