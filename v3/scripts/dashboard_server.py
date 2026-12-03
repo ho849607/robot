@@ -128,8 +128,9 @@ pre{background:#070b14;border:1px solid var(--border);border-radius:8px;padding:
             <option value="unverified_only">🔒 보수 모드 (UNVERIFIED 고정)</option>
           </select>
           <label style="font-size:12px;color:var(--muted)">Conf
-            <input id="inpConf" type="number" step="0.05" min="0.10" max="0.90" value="0.25" style="width:64px">
+            <input id="inpConf" type="number" step="0.05" min="0.10" max="0.90" value="0.15" style="width:64px">
           </label>
+          <label style="font-size:12px;color:var(--muted)"><input id="chkMirror" type="checkbox" checked onchange="sendCtrl('start')"> 좌우 반전 (거울 모드)</label>
           <button id="btnStart" class="btn start" onclick="sendCtrl('start')">▶ 시작</button>
           <button id="btnPause" class="btn pause" onclick="sendCtrl('pause')">⏸ 일시정지</button>
           <button id="btnStop" class="btn stop" onclick="sendCtrl('stop')">⏹ 종료</button>
@@ -337,11 +338,12 @@ function attachStream(){
 async function sendCtrl(action){
   const source = document.getElementById('selSource').value;
   const condition_mode = document.getElementById('selCondMode').value;
-  const conf = parseFloat(document.getElementById('inpConf').value || '0.25');
+  const conf = parseFloat(document.getElementById('inpConf').value || '0.15');
+  const mirror_camera = document.getElementById('chkMirror').checked;
   const res = await fetch('/api/control', {
     method:'POST',
     headers:{'Content-Type':'application/json'},
-    body:JSON.stringify({action, source, conf, condition_mode})
+    body:JSON.stringify({action, source, conf, condition_mode, mirror_camera})
   });
   const data = await res.json();
   renderStatus(data);
@@ -376,16 +378,17 @@ function renderStatus(d){
     errBox.classList.add('hidden');
   }
 
-  document.getElementById('kpiCount').textContent = mt.parcel_count ?? 0;
+  document.getElementById('kpiCount').textContent = mt.displaying_analyzed_frame ? (mt.parcel_count ?? 0) : 0;
   document.getElementById('kpiFps').textContent = (mt.fps ?? 0).toFixed(1);
   document.getElementById('kpiMs').textContent = (mt.inference_ms ?? 0).toFixed(1);
   document.getElementById('kpiAiFps').textContent = (mt.analysis_fps ?? 0).toFixed(1);
   const age = d.analysis_age_ms;
   const state = d.analysis_state || 'IDLE';
   const analysisStatus = document.getElementById('analysisStatus');
+  const noParcel = state === 'RESULT' && (mt.parcel_count || 0) === 0;
   analysisStatus.textContent = mt.displaying_analyzed_frame
     ? '판정 완료 프레임 · 촬영 후 ' + ((age || 0) / 1000).toFixed(2) + '초'
-    : (state === 'ERROR' ? 'AI 분석 오류 · ' + (mt.analysis_error || '모델 확인 필요') : '현재 영상 · 최신 판정 대기 (' + d.stream_state + ')');
+    : (state === 'ERROR' ? 'AI 분석 오류 · ' + (mt.analysis_error || '모델 확인 필요') : (noParcel ? '택배 미검출 · 상자를 중앙에 가까이 비춰 주세요' : '현재 영상 · 최신 판정 대기 (' + d.stream_state + ')'));
 
   document.getElementById('kpiConf').textContent = (mt.max_confidence ?? 0).toFixed(2);
 
@@ -400,7 +403,7 @@ function renderStatus(d){
 
   const tb = document.getElementById('detTbody');
   if(!mt.displaying_analyzed_frame || !d.objects || !d.objects.length){
-    tb.innerHTML = '<tr><td colspan="6" style="color:var(--muted)">' + (mt.displaying_analyzed_frame ? '검출된 택배 없음' : '최신 판정 대기 중') + '</td></tr>';
+    tb.innerHTML = '<tr><td colspan="6" style="color:var(--muted)">' + (noParcel ? '검출된 택배 없음' : '최신 판정 대기 중') + '</td></tr>';
   } else {
     tb.innerHTML = d.objects.map(o => {
       const bcls = o.condition==='NORMAL' ? 'b-done' : (o.condition==='DEFECT' ? 'b-def' : 'b-rev');
@@ -955,6 +958,7 @@ def make_handler(controller: RealtimeStreamController, review_store: BoxReviewSt
                         source_spec=body.get("source"),
                         conf=body.get("conf"),
                         condition_mode=body.get("condition_mode"),
+                        mirror_camera=body.get("mirror_camera"),
                     )
                 elif act == "pause":
                     payload = controller.pause()
