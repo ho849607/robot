@@ -145,7 +145,16 @@ def main():
     ctrl = RealtimeStreamController(engine)
     cam_out = RUNS_DIR / "camera_live_check"
     cam_out.mkdir(parents=True, exist_ok=True)
-    p_start = ctrl.start("camera:0", conf=0.25)
+    def wait_for_stream(ctrl, timeout=12.0):
+        deadline = time.monotonic() + timeout
+        payload = ctrl.get_payload()
+        while payload["stream_state"] == "STARTING" and time.monotonic() < deadline:
+            time.sleep(0.05)
+            payload = ctrl.get_payload()
+        return payload
+
+    ctrl.start("camera:0", conf=0.25)
+    p_start = wait_for_stream(ctrl)
     if p_start["stream_state"] == "RUNNING":
         time.sleep(2.5)
         p_mid = ctrl.get_payload()
@@ -173,6 +182,7 @@ def main():
     # 4) 동영상 입력 스트림 검증 (다중 택배 MP4 스트림)
     mp_spec = f"video:{RUNS_DIR / 'multiparcel_test' / 'multiparcel_stream.mp4'}"
     ctrl.start(mp_spec, conf=0.25)
+    wait_for_stream(ctrl)
     time.sleep(2.5)
     p_vid = ctrl.get_payload()
     ctrl.stop()
@@ -184,7 +194,8 @@ def main():
     }
 
     # 5) 카메라 연결 실패 처리 검증 (존재하지 않는 camera:99)
-    p_err = ctrl.start("camera:99", conf=0.25)
+    ctrl.start("camera:99", conf=0.25)
+    p_err = wait_for_stream(ctrl)
     ctrl.stop()
     results["camera_failure_handling"] = {
         "status": "PASS" if (
