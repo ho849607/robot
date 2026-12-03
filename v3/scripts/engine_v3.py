@@ -8,6 +8,7 @@
 """
 from __future__ import annotations
 
+import base64
 import csv
 import hashlib
 import json
@@ -599,6 +600,9 @@ class RealtimeStreamController:
         self.analysis_jpeg = make_placeholder_jpeg("WAITING FOR ANALYSIS", "No completed inspection yet.")
         self.analysis_state = "IDLE"
         self.analysis_sequence = 0
+        self._live_review = []
+        self._live_review_revision = 0
+        self._live_review_signatures = {}
         self.analysis_capture_time = None
         self._analysis_signature = None
         self._analysis_regions = []
@@ -684,6 +688,7 @@ class RealtimeStreamController:
         self.analysis_capture_time = None
         self._analysis_signature = None
         self._analysis_regions = []
+        self._live_review_signatures.clear()
         self.analysis_sequence += 1
         self.analysis_jpeg = make_placeholder_jpeg(state, "No current inspection result.")
         self.metrics.update(inference_ms=0.0, analysis_fps=0.0, parcel_count=0, displaying_analyzed_frame=False,
@@ -772,6 +777,72 @@ class RealtimeStreamController:
             display.append(out)
         return cv2.flip(frame, 1), display
 
+    def _collect_live_review(self, frame, objects):
+        """Snapshot only detected parcels; keep the exact verdict, not a new inference."""
+        records = []
+        h, w = frame.shape[:2]
+        for obj in objects:
+            if obj.get("condition") not in ("NORMAL", "DEFECT", "REVIEW", "ERROR"):
+                continue
+            x1, y1, x2, y2 = (int(round(v)) for v in obj["bbox"])
+            x1, y1, x2, y2 = max(0, x1), max(0, y1), min(w, x2), min(h, y2)
+            if x2 <= x1 or y2 <= y1:
+                continue
+            crop = frame[y1:y2, x1:x2].copy()
+            sig = cv2.resize(cv2.cvtColor(crop, cv2.COLOR_BGR2GRAY), (32, 32), interpolation=cv2.INTER_AREA)
+            records.append((obj, sig, crop, (x1, y1)))
+        return records
+
+    def _publish_live_review_locked(self, records):
+        """Bounded session history; no writes of webcam images to disk."""
+        present_ids = set()
+        for obj, sig, crop, (x1, y1) in records:
+            oid = obj.get("object_id", 0)
+            present_ids.add(oid)
+            identity = (obj.get("condition"), obj.get("condition_class"), tuple(obj.get("defect_reasons") or []))
+            old = self._live_review_signatures.get(oid)
+            now = time.monotonic()
+            if old and old[0] == identity:
+                if now - old[2] < 1.0 or float(cv2.absdiff(sig, old[1]).mean()) < 9.0:
+                    continue
+            # Crop to parcel and draw only on the exact inspected pixels.
+            for reg in obj.get("analyzed_regions") or []:
+                if reg.get("status") not in ("NORMAL_REGION", "UNCERTAIN"):
+                    continue
+                a, b, c, d = (int(round(v)) for v in reg["bbox"])
+                cv2.rectangle(crop, (a-x1, b-y1), (c-x1, d-y1), GREEN if reg["status"] == "NORMAL_REGION" else YELLOW, 1)
+            for reg in obj.get("damage_regions") or []:
+                a, b, c, d = (int(round(v)) for v in reg["bbox"])
+                cv2.rectangle(crop, (a-x1, b-y1), (c-x1, d-y1), RED, 3)
+            jpg = self._preview_jpeg(crop)
+            if not jpg:
+                continue
+            self._live_review_revision += 1
+            self._live_review.insert(0, {
+                "id": self._live_review_revision,
+                "timestamp": datetime.now().isoformat(timespec="seconds"),
+                "source": self.source_spec,
+                "condition": obj["condition"],
+                "condition_class": obj.get("condition_class", obj.get("class", "parcel")),
+                "normal_prob": obj.get("normal_prob"),
+                "defect_prob": obj.get("defect_prob"),
+                "orientation": obj.get("orientation", "unknown"),
+                "decision_reasons": obj.get("decision_reasons", []),
+                "defect_reasons": obj.get("defect_reasons", []),
+                "image_b64": base64.b64encode(jpg).decode("ascii"),
+                "condition_verified": False,
+            })
+            del self._live_review[12:]
+            self._live_review_signatures[oid] = (identity, sig, now)
+        for oid in list(self._live_review_signatures):
+            if oid not in present_ids:
+                del self._live_review_signatures[oid]
+
+    def get_live_review(self, after=-1):
+        with self._lock:
+            revision = self._live_review_revision
+            return {"revision": revision, "records": list(self._live_review) if after != revision else None}
+
     @staticmethod
     def _scene_signature(frame):
         # Comparison is only for display, never classification.
@@ -852,6 +923,12 @@ class RealtimeStreamController:
                             objects, infer_ms = [], 0.0
                             err = f"{type(exc).__name__}: {exc}"
                             jpg = make_placeholder_jpeg("ANALYSIS ERROR", err, is_error=True)
+                        records = []
+                        if not err and spec.startswith("camera:"):
+                            try:
+                                records = self._collect_live_review(frame, objects)
+                            except Exception:
+                                records = []
                         now = time.perf_counter()
                         rate = 1.0 / max(now - last_done, 0.001) if last_done else 0.0
                         last_done = now
@@ -870,6 +947,10 @@ class RealtimeStreamController:
                                 for o in objects if "bbox" in o
                             ]
                             self.analysis_sequence += 1
+                            try:
+                                self._publish_live_review_locked(records)
+                            except Exception as log_error:
+                                self.metrics["live_review_error"] = type(log_error).__name__
                             self.analysis_state = "ERROR" if err or any(o.get("condition") == "ERROR" for o in objects) else "RESULT"
                             confs = [o["confidence"] for o in objects]
                             self.metrics.update(inference_ms=round(infer_ms, 2),
@@ -1021,6 +1102,7 @@ class BoxReviewStore:
         self._lock = threading.Lock()
         self.items: list[dict[str, Any]] = []
         self._by_uid: dict[str, dict[str, Any]] = {}
+        self._review_infer_lock = threading.Lock()
         self.ai_cache: dict[str, dict[str, Any]] = {}
         if BOX_AI_CACHE_JSON.is_file():
             try:
@@ -1048,7 +1130,9 @@ class BoxReviewStore:
             for key in ("appearance_condition", "appearance_class", "defect_reasons", "damage_regions", "analyzed_regions", "decision_reasons"):
                 item[key] = ai.get(key)
             item["suggested_candidate"] = item["ai_class"]
-            if item["ai_condition"] == "DEFECT":
+            if item["ai_condition"] == "ERROR":
+                item["candidate_reason"] = "AI 분석 오류: " + str(ai.get("condition_error") or "모델 또는 이미지 확인 필요")
+            elif item["ai_condition"] == "DEFECT":
                 item["candidate_reason"] = (
                     "상자 운송장 위치 불량(옆면 운송장 또는 윗면 운송장 미확인) — 직접 확인 후 확정하세요."
                     if item["ai_class"] == "box_orientation" else
@@ -1159,48 +1243,58 @@ class BoxReviewStore:
 
         self._persist()
 
+    def analyze_review_item(self, uid: str, force: bool = False) -> dict[str, Any]:
+        """Inspect a selected dataset photo, preserve human decisions, save AI result only."""
+        with self._review_infer_lock:
+            with self._lock:
+                if uid not in self._by_uid:
+                    raise KeyError("Unknown review item")
+                it = self._by_uid[uid]
+                if not force and it.get("ai_condition") not in ("UNANALYZED", "ERROR"):
+                    return dict(it)
+                meta = dict(it)
+            try:
+                if self.engine is None:
+                    raise RuntimeError("Engine not attached")
+                analyzer = self.engine._ensure_condition_analyzer()
+                if not analyzer.available:
+                    raise RuntimeError(analyzer.error or "MODEL_UNAVAILABLE")
+                if meta.get("custom_upload"):
+                    img_p = UPLOADED_BOXES_DIR / f"{uid}.jpg"
+                else:
+                    conv_p = V2_DIR / "converted" / f"{uid}.jpg"
+                    img_p = conv_p if conv_p.is_file() else (V2_DIR / "masked" / f"{uid}.jpg")
+                bgr = imread_safe(img_p)
+                if bgr is None:
+                    raise RuntimeError("IMAGE_READ_ERROR")
+                from local_damage_analyzer import evaluate_parcels_three_stage
+                c_res = evaluate_parcels_three_stage(bgr, [{"bbox": meta["bbox_xyxy"], "class": "parcel"}], analyzer)[0]
+            except Exception as exc:
+                c_res = {"condition": "ERROR", "condition_class": "REVIEW",
+                         "condition_error": f"{type(exc).__name__}: {exc}"}
+            with self._lock:
+                self.ai_cache[uid] = {
+                    "condition": c_res["condition"],
+                    "predicted_class": c_res.get("condition_class", "REVIEW"),
+                    "normal_prob": c_res.get("normal_prob", 0.0),
+                    "defect_prob": c_res.get("defect_prob", 0.0),
+                    "class_probs": c_res.get("class_probs", {}),
+                    "orientation": c_res.get("orientation", "unknown"),
+                    **{k: c_res[k] for k in ("appearance_condition", "appearance_class", "defect_reasons", "damage_regions", "analyzed_regions", "decision_reasons", "condition_error") if k in c_res},
+                    "policy_version": "orientation-v2",
+                    "inferred_at": datetime.now().isoformat(timespec="seconds"),
+                    "device": str(self.engine.device) if self.engine is not None else "unknown",
+                }
+                self._apply_ai_fields(it)
+                self._save_ai_cache()
+                self._persist()
+                return dict(it)
+
     def run_ai_judgment_all(self, force: bool = False) -> dict[str, Any]:
-        """모든 상자 항목에 대해 오프라인 2단계 AI 정상·불량 판별을 실제 일괄 추론하고 결과를 저장한다."""
-        if self.engine is None:
-            raise RuntimeError("Engine not attached to BoxReviewStore")
-        analyzer = self.engine._ensure_condition_analyzer()
-        if not analyzer.available:
-            raise RuntimeError(f"Condition analyzer unavailable: {analyzer.error}")
-
-        targets = [it for it in self.items if force or it["uid"] not in self.ai_cache]
-        if not targets:
-            return self.summary()
-
-        from local_damage_analyzer import evaluate_parcels_three_stage
-        now_iso = datetime.now().isoformat(timespec="seconds")
-        for it in targets:
-            uid = it["uid"]
-            if it.get("custom_upload"):
-                img_p = UPLOADED_BOXES_DIR / f"{uid}.jpg"
-            else:
-                conv_p = V2_DIR / "converted" / f"{uid}.jpg"
-                img_p = conv_p if conv_p.is_file() else (V2_DIR / "masked" / f"{uid}.jpg")
-            bgr = imread_safe(img_p)
-            if bgr is None:
-                continue
-            c_res = evaluate_parcels_three_stage(bgr, [{"bbox": it["bbox_xyxy"], "class": "parcel"}], analyzer)[0]
-            self.ai_cache[uid] = {
-                "condition": c_res["condition"],
-                "predicted_class": c_res["condition_class"],
-                "normal_prob": c_res.get("normal_prob", 0.0),
-                "defect_prob": c_res.get("defect_prob", 0.0),
-                "class_probs": c_res.get("class_probs", {}),
-                "orientation": c_res.get("orientation", "unknown"),
-                **{k: c_res[k] for k in ("appearance_condition", "appearance_class", "defect_reasons", "damage_regions", "analyzed_regions", "decision_reasons") if k in c_res},
-                "policy_version": "orientation-v2",
-                "inferred_at": now_iso,
-                "device": str(analyzer.device),
-            }
-            self._apply_ai_fields(it)
-
         with self._lock:
-            self._save_ai_cache()
-            self._persist()
+            targets = [it["uid"] for it in self.items if force or it.get("ai_condition") in ("UNANALYZED", "ERROR")]
+        for uid in targets:
+            self.analyze_review_item(uid, force=force)
         return self.summary()
 
     def add_uploaded_box_photo(self, raw_bytes: bytes, filename: str) -> dict[str, Any]:
