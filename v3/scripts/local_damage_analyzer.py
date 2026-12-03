@@ -439,6 +439,7 @@ def evaluate_parcels_three_stage(
     analyzer: Any,
     known_mask_rects_per_obj: list[list[list[float]]] | None = None,
     is_fallback_bbox: bool = False,
+    fast_live: bool = False,
 ) -> list[dict[str, Any]]:
     """탐지된 모든 택배에 대해 Stage-2(전역) + Stage-3(국소) 배치 추론 및 판정 정책을 일괄 수행."""
     if not raw_detections:
@@ -447,7 +448,10 @@ def evaluate_parcels_three_stage(
     policy = analyzer.policy
     q_cfg = policy["image_quality_and_visibility"]
     g_cfg = policy["stage2_global"]
-    l_cfg = policy["stage3_local"]
+    l_cfg = dict(policy["stage3_local"])
+    if fast_live:
+        # Keep all nine canonical corners/edges/surface patches; omit redundant sliding windows.
+        l_cfg["enable_sliding_windows"] = False
 
     fh, fw = frame_bgr.shape[:2]
 
@@ -904,6 +908,7 @@ def evaluate_parcels_three_stage(
             "orientation_metrics": pose_metrics if kind == "box" else {},
             "parcel_kind": kind,
             "condition_verified": False,
+            "inspection_profile": "live_9_regions" if fast_live else "full_regions",
             "global_normal_score": round(g_norm, 4),
             "global_defect_score": round(g_def, 4),
             "local_defect_score": round(max_local_defect, 4),
