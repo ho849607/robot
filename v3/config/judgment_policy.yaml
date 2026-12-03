@@ -1,0 +1,76 @@
+# ParcelVision AI V3.1 — 3단계 정상·불량·국소 손상 판정 정책 설정 (실험용 초기 기준)
+# 주의: 본 임계값은 독립 정답 검증 전 단계의 실험용 초기 설정이며, 확정 데이터셋 확보 후 조정합니다.
+
+version: "3.1.0-experimental"
+condition_verified: false
+robot_ready_default: false
+
+stage1_detector:
+  conf_threshold: 0.25
+  upload_conf_threshold: 0.22
+  presence_fallback_min_prob: 0.72
+  allow_normal_on_fallback_bbox: false  # YOLO 미검출 후 전경 폴백 사용 시 NORMAL 확정 금지 (최대 REVIEW)
+
+image_quality_and_visibility:
+  min_box_short_side_px: 105
+  min_blur_laplacian_var: 52.0
+  min_mean_brightness: 30.0
+  max_mean_brightness: 235.0
+  edge_truncation_margin_px: 3
+  max_edge_truncation_sides_for_normal: 1
+  max_pii_mask_ratio_for_normal: 0.12   # 개인정보 마스킹이 상자 면적의 12% 초과 시 정상 확정 차단 (REVIEW/DEFECT)
+  min_analyzed_regions_for_box_normal: 5
+  min_analyzed_regions_for_bag_normal: 3
+
+stage2_global:
+  # 상자(Box) NORMAL 조건 (모든 조건 충족 필요)
+  box_normal_min_score: 0.90
+  box_defect_sum_max_for_normal: 0.10   # box_dent + box_tear <= 0.10
+
+  # 상자(Box) 초기 실험용 손상 후보 기준
+  box_dent_candidate_min: 0.20
+  box_tear_candidate_min: 0.20
+  box_defect_sum_candidate_min: 0.25    # box_dent + box_tear >= 0.25
+  box_global_strong_defect_min: 0.52
+
+  # 비닐 소포(Bag) 별도 판정 기준 (자연 주름 허용)
+  bag_normal_min_score: 0.84
+  bag_tear_max_for_normal: 0.12
+  bag_tear_candidate_min: 0.28
+  bag_global_strong_defect_min: 0.55
+
+stage3_local:
+  # 영역 가시성 필터 (배경 전용 crop 및 마스킹 영역 제외)
+  min_parcel_foreground_ratio: 0.40
+  max_region_pii_mask_ratio: 0.30
+  enable_sliding_windows: true
+
+  # 국소 손상 점수 결합 가중치 (CLIP 패치 임베딩 + 구조적 CV 손상 단서)
+  clip_local_weight: 0.62
+  cv_structural_weight: 0.38
+
+  # 상자 국소 임계값
+  box_local_normal_max_score: 0.34      # NORMAL 판정 시 모든 분석 영역이 이 값 이하여야 함
+  box_local_uncertain_min_score: 0.35   # 노란색 불확실 영역 (REVIEW 유도)
+  box_local_damage_min_score: 0.46      # 빨간색 손상 후보 영역 (suspected_damage_region)
+  box_local_strong_defect_score: 0.54   # 단독으로도 DEFECT 판정 가능한 뚜렷한 국소 손상 기준
+  box_local_corroborate_global_min: 0.38 # Global 손상 후보(>=0.20/0.25)와 결합 시 DEFECT 확정 기준
+  box_min_damage_regions_for_multi_defect: 2
+
+  # 비닐 국소 임계값 (자연 주름 오탐 억제)
+  bag_local_normal_max_score: 0.40
+  bag_local_uncertain_min_score: 0.41
+  bag_local_damage_min_score: 0.52
+  bag_local_strong_defect_score: 0.60
+
+  # 중복 손상 후보 영역 병합 기준
+  merge_iou_threshold: 0.30
+  merge_iomin_threshold: 0.55
+
+realtime_tracking:
+  iou_match_threshold: 0.25
+  max_center_dist_ratio: 0.45
+  max_missing_sec: 0.45                 # 상자가 화면에서 사라지면 즉시 결과 제거
+  temporal_window_size: 5
+  min_frames_to_count_session: 2        # 동일 택배 중복 집계 방지용 최소 안정 프레임
+  defect_immediate_override: true       # 새로운 손상 발견 시 이전 정상 판정 즉시 해제

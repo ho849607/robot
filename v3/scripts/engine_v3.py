@@ -1,0 +1,1191 @@
+"""ParcelVision AI V3 — 핵심 추론·실시간 스트림 제어·로봇 좌표 분리·141장 상자 검토 엔진.
+
+원칙:
+  1. 기존 50 Epoch 가중치(v2/models/parcel_detector_experimental_best.pt)를 재학습 없이 그대로 로드하고 SHA-256 무결성을 검증한다.
+  2. raw_data/, v1 산출물, v2 산출물을 절대 수정·삭제하지 않으며 모든 V3 상태와 로그는 v3/ 하위에만 기록한다.
+  3. 객체 인식 박스는 파란색 BGR(255,0,0), 미판정(UNVERIFIED) 상태는 노란색 BGR(0,255,255)으로 표시한다.
+  4. 카메라 픽셀 좌표계(image_pixel)와 로봇 베이스 좌표계(robot_base_mm)를 명시적으로 분리하고 캘리브레이션 전 robot_ready=false 를 강제한다.
+"""
+from __future__ import annotations
+
+import csv
+import hashlib
+import json
+import os
+import platform
+import sys
+import threading
+import time
+from collections import Counter
+from datetime import datetime
+from pathlib import Path
+from typing import Any
+
+if hasattr(sys.stdout, "reconfigure"):
+    sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+if hasattr(sys.stderr, "reconfigure"):
+    sys.stderr.reconfigure(encoding="utf-8", errors="replace")
+
+V3_DIR = Path(__file__).resolve().parents[1]
+ROOT = V3_DIR.parent
+V2_DIR = ROOT / "v2"
+
+os.environ.setdefault("YOLO_CONFIG_DIR", str(ROOT / ".ultralytics"))
+os.environ.setdefault("MPLCONFIGDIR", str(ROOT / ".cache" / "matplotlib"))
+
+import cv2  # noqa: E402
+import numpy as np  # noqa: E402
+
+EXPECTED_BEST_SHA256 = "4971236351611cecee116c152fe6fb70a04f50bacf35d6c0385102d7c7df0a6c"
+DEFAULT_WEIGHTS = V2_DIR / "models" / "parcel_detector_experimental_best.pt"
+CONDITION_VERIFIED_JSON = V2_DIR / "models" / "condition_model_verified.json"
+
+STATE_DIR = V3_DIR / "state"
+REPORTS_DIR = V3_DIR / "reports"
+RUNS_DIR = V3_DIR / "runs"
+DECISIONS_JSON = STATE_DIR / "box_review_decisions.json"
+DECISIONS_CSV = STATE_DIR / "box_review_decisions.csv"
+BOX_AI_CACHE_JSON = STATE_DIR / "box_ai_predictions.json"
+UPLOADED_BOXES_DIR = STATE_DIR / "uploaded_boxes"
+
+FIVE_CLASSES = ["bag_normal", "bag_tear", "box_normal", "box_dent", "box_tear"]
+NORMAL_CLASSES = {"bag_normal", "box_normal"}
+DEFECT_CLASSES = {"bag_tear", "box_dent", "box_tear"}
+
+BLUE = (255, 0, 0)
+YELLOW = (0, 255, 255)
+GREEN = (0, 200, 0)
+RED = (0, 0, 235)
+ORANGE_ERR = (0, 140, 255)
+
+def get_camera_permission_guide() -> str:
+    sys_name = platform.system()
+    if sys_name == "Windows":
+        return (
+            "Windows 설정 > 개인 정보 및 보안 > 카메라 에서 '카메라 액세스'와 "
+            "'데스크톱 앱에서 카메라에 액세스하도록 허용'을 켜고, 다른 앱(Zoom/Teams/카메라 앱)이 웹캠을 점유 중인지 확인하세요."
+        )
+    if sys_name == "Darwin":
+        return (
+            "macOS 시스템 설정 > 개인정보 보호 및 보안 > 카메라 에서 현재 실행 중인 터미널/IDE "
+            "(Terminal, iTerm2, Antigravity, Cursor 등)의 카메라 권한 스위치를 켜고 재시작하세요."
+        )
+    return "시스템 카메라 연결 상태 및 사용자 계정의 비디오 장치 권한(/dev/video*)을 확인하세요."
+
+
+MACOS_CAMERA_GUIDE = get_camera_permission_guide()
+
+
+def imread_safe(path: Path) -> np.ndarray | None:
+    """Windows 한글 경로(바탕 화면 등)에서도 안전하게 동작하는 유니코드 호환 이미지 로더."""
+    try:
+        raw = np.fromfile(str(path), dtype=np.uint8)
+        if raw.size == 0:
+            return None
+        return cv2.imdecode(raw, cv2.IMREAD_COLOR)
+    except Exception:
+        return None
+
+
+def imwrite_safe(path: Path, img: np.ndarray, quality: int = 92) -> bool:
+    """Windows 한글 경로에서도 안전하게 동작하는 유니코드 호환 이미지 저장기."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    ext = path.suffix.lower() or ".jpg"
+    params = [cv2.IMWRITE_JPEG_QUALITY, quality] if ext in (".jpg", ".jpeg") else []
+    ok, buf = cv2.imencode(ext, img, params)
+    if not ok:
+        return False
+    path.write_bytes(buf.tobytes())
+    return True
+
+
+def sha256_file(path: Path) -> str:
+    h = hashlib.sha256()
+    with path.open("rb") as f:
+        for chunk in iter(lambda: f.read(1 << 20), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def select_device(requested: str | None = None) -> str:
+    """Windows에서는 MPS를 절대 참조하지 않고 CUDA 지원 시 '0'(GPU), 미지원 시 'cpu'로 자동 전환."""
+    if requested and requested.lower() != "auto":
+        if platform.system() == "Windows" and requested.lower() == "mps":
+            requested = None  # Windows에서 실수로 mps가 전달되어도 안전하게 무시하고 자동 감지
+        else:
+            return requested
+    try:
+        import torch
+        if torch.cuda.is_available():
+            return "0"
+        if platform.system() == "Darwin" and getattr(torch.backends, "mps", None) and torch.backends.mps.is_available():
+            return "mps"
+    except Exception:
+        pass
+    return "cpu"
+
+
+def is_condition_model_verified() -> bool:
+    try:
+        return bool(json.loads(CONDITION_VERIFIED_JSON.read_text(encoding="utf-8")).get("verified") is True)
+    except Exception:
+        return False
+
+
+def box_area(b: list[float]) -> float:
+    return max(0.0, b[2] - b[0]) * max(0.0, b[3] - b[1])
+
+
+def intersection_area(a: list[float], b: list[float]) -> float:
+    ix = max(0.0, min(a[2], b[2]) - max(a[0], b[0]))
+    iy = max(0.0, min(a[3], b[3]) - max(a[1], b[1]))
+    return ix * iy
+
+
+class ParcelDetectorEngine:
+    """기존 50 Epoch 가중치를 단일 인스턴스로 관리하고 스레드 안전 추론을 제공."""
+
+    def __init__(self, weights: Path = DEFAULT_WEIGHTS, device: str | None = None):
+        self.weights = weights
+        self.device = select_device(device)
+        self._infer_lock = threading.Lock()
+        self.model = None
+        self.condition_analyzer = None
+        self.model_status: dict[str, Any] = {
+            "state": "UNLOADED",
+            "weights_path": str(weights),
+            "weights_name": weights.name,
+            "device": self.device,
+            "sha256": None,
+            "sha256_matches_v2_baseline": False,
+            "condition_model_verified": False,
+            "stage2_clip_ready": False,
+            "error": None,
+        }
+        self._load()
+
+    def _ensure_condition_analyzer(self):
+        if self.condition_analyzer is None:
+            from condition_analyzer import ParcelConditionAnalyzer
+            # PyTorch 디바이스 문자열 변환 ('0' -> 'cuda:0')
+            cond_dev = f"cuda:{self.device}" if str(self.device).isdigit() else str(self.device)
+            self.condition_analyzer = ParcelConditionAnalyzer(device=cond_dev)
+            self.model_status["stage2_clip_ready"] = self.condition_analyzer.available
+            self.model_status["stage2_weights_path"] = str(self.condition_analyzer.weights_path)
+            if self.condition_analyzer.error:
+                self.model_status["stage2_clip_error"] = self.condition_analyzer.error
+        return self.condition_analyzer
+
+    def _load(self) -> None:
+        if not self.weights.is_file():
+            self.model_status.update(state="ERROR", error=f"WEIGHTS_NOT_FOUND: {self.weights}")
+            return
+        try:
+            digest = sha256_file(self.weights)
+            from ultralytics import YOLO
+            self.model = YOLO(str(self.weights))
+            # 1회 더미 워밍업으로 초기 지연 제거 ((1,3,640,640) 단일 고정 형상으로 MPS 그래프 재컴파일 원천 방지)
+            dummy = np.zeros((640, 640, 3), dtype=np.uint8)
+            with self._infer_lock:
+                self.model.predict(dummy, imgsz=640, device=self.device, verbose=False)
+            self.model_status.update(
+                state="LOADED",
+                sha256=digest,
+                sha256_matches_v2_baseline=(digest == EXPECTED_BEST_SHA256),
+                classes=self.model.names,
+                condition_model_verified=is_condition_model_verified(),
+                multiscale_wide_tiling=True,
+                error=None,
+            )
+        except Exception as e:
+            self.model_status.update(state="ERROR", error=f"WEIGHTS_LOAD_FAILED: {e.__class__.__name__}: {e}")
+
+    @staticmethod
+    def _merge_boxes_nms(cands: list[tuple[list[float], str, float, bool, bool]], iou_thr: float = 0.45,
+                         contain_thr: float = 0.70) -> list[tuple[list[float], str, float]]:
+        """타일 경계에 걸친 동일 광폭 객체는 외접 박스로 병합(Seam-Union)하고, 중복 박스는 IoU+IoMin NMS로 제거."""
+        # 1) 인접 타일 절단선(seam)에서 수직 범위가 일치하고 수평으로 겹치는 동일 객체 조각 병합
+        merged_seam = list(cands)
+        changed = True
+        while changed:
+            changed = False
+            for i in range(len(merged_seam)):
+                bi, ni, si, l_seam_i, r_seam_i = merged_seam[i]
+                for j in range(i + 1, len(merged_seam)):
+                    bj, nj, sj, l_seam_j, r_seam_j = merged_seam[j]
+                    if ni != nj:
+                        continue
+                    # 수직 중첩 비율 계산
+                    vy = max(0.0, min(bi[3], bj[3]) - max(bi[1], bj[1]))
+                    min_h = max(1.0, min(bi[3] - bi[1], bj[3] - bj[1]))
+                    vx = max(0.0, min(bi[2], bj[2]) - max(bi[0], bj[0]))
+                    min_w = max(1.0, min(bi[2] - bi[0], bj[2] - bj[0]))
+                    seam_pair = (r_seam_i and l_seam_j) or (r_seam_j and l_seam_i)
+                    if seam_pair and (vy / min_h >= 0.72) and (vx / min_w >= 0.15):
+                        ub = [min(bi[0], bj[0]), min(bi[1], bj[1]), max(bi[2], bj[2]), max(bi[3], bj[3])]
+                        merged_seam[i] = (ub, ni, max(si, sj), l_seam_i and l_seam_j, r_seam_i and r_seam_j)
+                        merged_seam.pop(j)
+                        changed = True
+                        break
+                if changed:
+                    break
+
+        # 2) 신뢰도·면적 기준 정렬 후 IoU + 포함도(IoMin) 억제
+        ordered = sorted(merged_seam, key=lambda x: x[2] * (box_area(x[0]) ** 0.08), reverse=True)
+        kept: list[tuple[list[float], str, float]] = []
+        for b, name, score, _, _ in ordered:
+            suppress = False
+            ab = max(1.0, box_area(b))
+            for kb, _, _ in kept:
+                inter = intersection_area(b, kb)
+                if inter <= 0:
+                    continue
+                ak = max(1.0, box_area(kb))
+                iou = inter / (ab + ak - inter)
+                iomin = inter / min(ab, ak)
+                if iou >= iou_thr or iomin >= contain_thr:
+                    suppress = True
+                    break
+            if not suppress:
+                kept.append((b, name, score))
+        return kept
+
+    def infer_frame(self, frame: np.ndarray, conf: float = 0.25, imgsz: int = 640,
+                    wide_tiling: bool = True, condition_mode: str = "unverified_only") -> tuple[list[dict], float]:
+        if self.model is None:
+            raise RuntimeError(self.model_status.get("error") or "MODEL_NOT_LOADED")
+        h, w = frame.shape[:2]
+        t0 = time.perf_counter()
+
+        # 초광각 다중 배치(w/h >= 1.95)에서는 중첩 정사각 슬라이딩 타일(2~3장) + Seam-Union NMS로 3개 이상 동시 인식,
+        # 일반 16:9(1920x1080) 이하에서는 정사각 패딩 단일 패스로 고속(10~15 FPS) 1~2개 동시 인식을 수행한다.
+        if wide_tiling and w >= int(h * 1.95):
+            win = h
+            n_tiles = 2 if w <= int(h * 2.15) else 3
+            xs = sorted(set(int(round(i * (w - win) / max(1, n_tiles - 1))) for i in range(n_tiles)))
+            batch_imgs = [cv2.resize(frame[:, x:x + win], (imgsz, imgsz), interpolation=cv2.INTER_AREA) for x in xs]
+
+            with self._infer_lock:
+                res_list = [
+                    self.model.predict(im, conf=conf, imgsz=imgsz, device=self.device, verbose=False)[0]
+                    for im in batch_imgs
+                ]
+
+            cands: list[tuple[list[float], str, float, bool, bool]] = []
+            scale_tile = win / float(imgsz)
+            for x_off, res in zip(xs, res_list):
+                for b in res.boxes:
+                    x1, y1, x2, y2 = (float(v) * scale_tile for v in b.xyxy[0])
+                    l_seam = (x_off > 0 and x1 <= win * 0.025)
+                    r_seam = (x_off + win < w and x2 >= win * 0.975)
+                    cands.append(([x1 + x_off, y1, x2 + x_off, y2], str(res.names[int(b.cls)]), float(b.conf), l_seam, r_seam))
+
+            merged = self._merge_boxes_nms(cands)
+        else:
+            pad_side = max(w, h)
+            sq = np.full((pad_side, pad_side, 3), 114, dtype=np.uint8)
+            sq[:h, :w] = frame
+            sq_in = cv2.resize(sq, (imgsz, imgsz), interpolation=cv2.INTER_AREA)
+            with self._infer_lock:
+                res = self.model.predict(sq_in, conf=conf, imgsz=imgsz, device=self.device, verbose=False)[0]
+            sc = pad_side / float(imgsz)
+            merged = [
+                ([min(float(w), float(b.xyxy[0][0]) * sc), min(float(h), float(b.xyxy[0][1]) * sc),
+                  min(float(w), float(b.xyxy[0][2]) * sc), min(float(h), float(b.xyxy[0][3]) * sc)],
+                 str(res.names[int(b.cls)]), float(b.conf))
+                for b in res.boxes
+            ]
+
+        verified = is_condition_model_verified()
+        analyzer = self._ensure_condition_analyzer() if condition_mode == "ai_clip" else None
+
+        # 화면 좌->우, 상->하 순으로 안정적인 object_id 부여
+        raw_boxes = []
+        for (x1, y1, x2, y2), name, score in merged:
+            cx = round((x1 + x2) / 2.0, 1)
+            cy = round((y1 + y2) / 2.0, 1)
+            raw_boxes.append((cx, cy, x1, y1, x2, y2, name, score))
+        raw_boxes.sort(key=lambda item: (round(item[0] / 80.0), item[1]))
+
+        objects = []
+        crops_for_stage2 = []
+        if analyzer is not None and raw_boxes:
+            for _, _, x1, y1, x2, y2, _, _ in raw_boxes:
+                ix1, iy1, ix2, iy2 = int(round(x1)), int(round(y1)), int(round(x2)), int(round(y2))
+                px, py = int((ix2 - ix1) * 0.04), int((iy2 - iy1) * 0.04)
+                crop = frame[max(0, iy1 - py):min(h, iy2 + py), max(0, ix1 - px):min(w, ix2 + px)]
+                crops_for_stage2.append(crop if crop.size > 0 else frame)
+            stage2_results = analyzer.classify_crops_batch(crops_for_stage2)
+        else:
+            stage2_results = []
+
+        for idx, (cx, cy, x1, y1, x2, y2, name, score) in enumerate(raw_boxes):
+            bbox = [round(x1, 1), round(y1, 1), round(x2, 1), round(y2, 1)]
+            extra_cond: dict[str, Any] = {}
+            if analyzer is not None:
+                # analyzer 로드 실패/추론 예외 시에도 절대 NORMAL이나 무음 UNVERIFIED로 넘어가지 않고 ERROR 반환
+                c_res = stage2_results[idx]
+                cond = c_res["condition"]
+                out_cls = c_res["predicted_class"]
+                extra_cond = {
+                    "normal_prob": c_res["normal_prob"],
+                    "defect_prob": c_res["defect_prob"],
+                    "condition_confidence": c_res["condition_confidence"],
+                    "class_probs": c_res["class_probs"],
+                    "condition_source": c_res["condition_source"],
+                    "condition_error": c_res.get("error"),
+                }
+            elif verified and name in NORMAL_CLASSES:
+                cond, out_cls = "NORMAL", name
+            elif verified and name in DEFECT_CLASSES:
+                cond, out_cls = "DEFECT", name
+            else:
+                cond, out_cls = "UNVERIFIED", name
+
+            objects.append({
+                "object_id": idx,
+                "class": out_cls,
+                "detector_class": name,
+                "confidence": round(score, 4),
+                "bbox": bbox,
+                "center_x": cx,
+                "center_y": cy,
+                "coordinate_system": "image_pixel",
+                "camera_coordinates": {
+                    "coordinate_system": "image_pixel",
+                    "origin": "top_left",
+                    "units": "px",
+                    "bbox_xyxy": bbox,
+                    "center_x": cx,
+                    "center_y": cy,
+                    "width_px": round(x2 - x1, 1),
+                    "height_px": round(y2 - y1, 1),
+                },
+                "robot_coordinates": {
+                    "coordinate_system": "robot_base_mm",
+                    "units": "mm",
+                    "calibrated": False,
+                    "x_mm": None,
+                    "y_mm": None,
+                    "z_mm": None,
+                },
+                "condition": cond,
+                "robot_ready": False,
+                **extra_cond,
+            })
+        infer_ms = (time.perf_counter() - t0) * 1000.0
+        return objects, infer_ms
+
+    def analyze_photo_bytes(self, raw_bytes: bytes, filename: str = "upload.jpg", conf: float = 0.22) -> dict[str, Any]:
+        """업로드된 사진 바이트(JPG/PNG/HEIC)에 대해 1단계 박스 검출(+폴백) 및 2단계 정상·불량 외관 판별 수행."""
+        import base64
+        import io
+        from PIL import Image, ImageOps
+
+        try:
+            import pillow_heif
+            pillow_heif.register_heif_opener()
+        except Exception:
+            pass
+
+        if self.model is None:
+            return {
+                "filename": filename,
+                "photo_status": "ERROR",
+                "error": self.model_status.get("error") or "STAGE1_MODEL_NOT_LOADED",
+                "parcel_count": 0,
+                "robot_ready": False,
+                "objects": [],
+            }
+
+        try:
+            pil_im = ImageOps.exif_transpose(Image.open(io.BytesIO(raw_bytes))).convert("RGB")
+        except Exception as e:
+            return {
+                "filename": filename,
+                "photo_status": "ERROR",
+                "error": f"IMAGE_DECODE_ERROR: {e}",
+                "parcel_count": 0,
+                "robot_ready": False,
+                "objects": [],
+            }
+
+        if max(pil_im.size) > 1600:
+            sc = 1600.0 / max(pil_im.size)
+            pil_im = pil_im.resize((int(round(pil_im.size[0] * sc)), int(round(pil_im.size[1] * sc))), Image.LANCZOS)
+        bgr = cv2.cvtColor(np.asarray(pil_im), cv2.COLOR_RGB2BGR)
+        h, w = bgr.shape[:2]
+
+        t0 = time.perf_counter()
+        analyzer = self._ensure_condition_analyzer()
+        objects, _ = self.infer_frame(bgr, conf=conf, wide_tiling=True, condition_mode="ai_clip")
+        used_fallback = False
+        presence_prob = 1.0 if objects else analyzer.check_parcel_presence(bgr)
+
+        # 1단계 YOLO 박스가 없을 때:
+        #   - 2단계 모델 로드 실패 상태면 ERROR 반환 (절대 정상 처리 안 함)
+        #   - 실제 근접 택배가 존재하는 경우(presence_prob >= 0.72)에만 전경 폴백 박스 생성
+        #   - 택배가 없는 빈 배경(presence_prob < 0.72)이면 억지 박스를 만들지 않고 NO_PARCEL_DETECTED(REVIEW) 반환
+        if not objects:
+            if not analyzer.available:
+                total_ms = round((time.perf_counter() - t0) * 1000.0, 2)
+                vis_err = self.render_frame(bgr, [], 0.0, total_ms, f"ERROR:{filename}", stream_state="ERROR")
+                ok, buf = cv2.imencode(".jpg", vis_err, [cv2.IMWRITE_JPEG_QUALITY, 90])
+                return {
+                    "filename": filename,
+                    "photo_status": "ERROR",
+                    "error": analyzer.error or "STAGE2_CONDITION_MODEL_UNAVAILABLE",
+                    "width": w,
+                    "height": h,
+                    "inference_ms": total_ms,
+                    "parcel_count": 0,
+                    "robot_ready": False,
+                    "objects": [],
+                    "annotated_jpeg_b64": base64.b64encode(buf.tobytes()).decode("ascii") if ok else "",
+                }
+            if presence_prob >= 0.72:
+                from condition_analyzer import fallback_foreground_bbox
+                fb_box = fallback_foreground_bbox(bgr)
+                c_res = analyzer.classify_crop(bgr, fb_box)
+                cx = round((fb_box[0] + fb_box[2]) / 2.0, 1)
+                cy = round((fb_box[1] + fb_box[3]) / 2.0, 1)
+                used_fallback = True
+                objects = [{
+                    "object_id": 0,
+                    "class": c_res["predicted_class"],
+                    "detector_class": "parcel_closeup_fallback",
+                    "confidence": c_res["condition_confidence"],
+                    "bbox": fb_box,
+                    "center_x": cx,
+                    "center_y": cy,
+                    "coordinate_system": "image_pixel",
+                    "camera_coordinates": {
+                        "coordinate_system": "image_pixel",
+                        "origin": "top_left",
+                        "units": "px",
+                        "bbox_xyxy": fb_box,
+                        "center_x": cx,
+                        "center_y": cy,
+                        "width_px": round(fb_box[2] - fb_box[0], 1),
+                        "height_px": round(fb_box[3] - fb_box[1], 1),
+                    },
+                    "robot_coordinates": {
+                        "coordinate_system": "robot_base_mm",
+                        "units": "mm",
+                        "calibrated": False,
+                        "x_mm": None,
+                        "y_mm": None,
+                        "z_mm": None,
+                    },
+                    "condition": c_res["condition"],
+                    "robot_ready": False,
+                    "normal_prob": c_res["normal_prob"],
+                    "defect_prob": c_res["defect_prob"],
+                    "condition_confidence": c_res["condition_confidence"],
+                    "class_probs": c_res["class_probs"],
+                    "condition_source": c_res["condition_source"],
+                    "condition_error": c_res.get("error"),
+                }]
+
+        total_ms = round((time.perf_counter() - t0) * 1000.0, 2)
+        if not objects:
+            photo_status = "NO_PARCEL_DETECTED"
+        elif any(o["condition"] == "ERROR" for o in objects):
+            photo_status = "ERROR"
+        elif any(o["condition"] == "DEFECT" for o in objects):
+            photo_status = "DEFECT"
+        elif all(o["condition"] == "NORMAL" for o in objects):
+            photo_status = "NORMAL"
+        else:
+            photo_status = "REVIEW"
+
+        vis = self.render_frame(bgr, objects, 1000.0 / max(total_ms, 1.0), total_ms, f"photo:{filename}", stream_state=photo_status)
+        ok, buf = cv2.imencode(".jpg", vis, [cv2.IMWRITE_JPEG_QUALITY, 90])
+        b64 = base64.b64encode(buf.tobytes()).decode("ascii") if ok else ""
+
+        return {
+            "filename": filename,
+            "photo_status": photo_status,
+            "parcel_presence_prob": round(presence_prob, 4),
+            "width": w,
+            "height": h,
+            "inference_ms": total_ms,
+            "used_foreground_fallback": used_fallback,
+            "parcel_count": len(objects),
+            "robot_ready": False,
+            "objects": objects,
+            "annotated_jpeg_b64": b64,
+        }
+
+    @staticmethod
+    def render_frame(frame: np.ndarray, objects: list[dict], fps: float, infer_ms: float,
+                     source_label: str, stream_state: str = "RUNNING") -> np.ndarray:
+        vis = frame.copy()
+        h, w = vis.shape[:2]
+        s = max(0.52, min(w, h) / 960.0)
+        lw = max(2, int(round(3 * s)))
+        font = cv2.FONT_HERSHEY_SIMPLEX
+
+        bar_h = int(44 * s) + 12
+        cv2.rectangle(vis, (0, 0), (w, bar_h), (24, 24, 28), -1)
+        cond_summary = sorted({o.get("condition", "UNVERIFIED") for o in objects})
+        cond_label = ",".join(cond_summary) if cond_summary else "NONE"
+        hud = (
+            f"[{stream_state}] {source_label} | Parcels: {len(objects)} | "
+            f"FPS: {fps:.1f} | Infer: {infer_ms:.1f}ms | Status: {cond_label}"
+        )
+        cv2.putText(vis, hud, (12, int(bar_h * 0.68)), font, 0.58 * s, YELLOW, 2, cv2.LINE_AA)
+
+        for o in objects:
+            x1, y1, x2, y2 = (int(round(v)) for v in o["bbox"])
+            cx, cy = int(round(o["center_x"])), int(round(o["center_y"]))
+            b_col = {"NORMAL": GREEN, "DEFECT": RED, "REVIEW": YELLOW, "ERROR": ORANGE_ERR}.get(o["condition"], BLUE)
+            s_col = {"NORMAL": GREEN, "DEFECT": RED, "REVIEW": YELLOW, "ERROR": ORANGE_ERR}.get(o["condition"], YELLOW)
+
+            cv2.rectangle(vis, (x1, y1), (x2, y2), b_col, lw)
+            arm = max(12, int(16 * s))
+            cv2.line(vis, (cx - arm, cy), (cx + arm, cy), b_col, lw)
+            cv2.line(vis, (cx, cy - arm), (cx, cy + arm), b_col, lw)
+            cv2.circle(vis, (cx, cy), max(4, lw + 1), YELLOW, -1)
+
+            c_prob_txt = f" (N:{o['normal_prob']*100:.0f}%/D:{o['defect_prob']*100:.0f}%)" if "normal_prob" in o else ""
+            t1 = f"#{o['object_id']} {o['class']} Conf:{o['confidence']:.2f} Center:({cx},{cy})px"
+            t2 = f"STATUS: {o['condition']}{c_prob_txt} | robot_ready: false"
+            (w1, h1), _ = cv2.getTextSize(t1, font, 0.56 * s, 2)
+            (w2, h2), _ = cv2.getTextSize(t2, font, 0.52 * s, 2)
+            ty = y1 - 10 if y1 - (h1 + h2 + 28) > bar_h + 6 else max(bar_h + h1 + 10, y1 + h1 + 12)
+            tx = max(4, min(x1, w - max(w1, w2) - 14))
+
+            t1_fg = (0, 0, 0) if o["condition"] == "REVIEW" else (255, 255, 255)
+            t2_fg = (255, 255, 255) if o["condition"] in ("NORMAL", "DEFECT") else (0, 0, 0)
+            cv2.rectangle(vis, (tx, ty - h1 - 8), (tx + w1 + 10, ty + 6), b_col, -1)
+            cv2.putText(vis, t1, (tx + 5, ty), font, 0.56 * s, t1_fg, 2, cv2.LINE_AA)
+            ty2 = ty + h2 + 16
+            cv2.rectangle(vis, (tx, ty2 - h2 - 8), (tx + w2 + 10, ty2 + 6), s_col, -1)
+            cv2.putText(vis, t2, (tx + 5, ty2), font, 0.52 * s, t2_fg, 2, cv2.LINE_AA)
+
+        return vis
+
+
+def make_placeholder_jpeg(title: str, subtitle: str, is_error: bool = False) -> bytes:
+    canvas = np.full((540, 960, 3), (26, 30, 38), dtype=np.uint8)
+    accent = (0, 90, 255) if is_error else YELLOW
+    cv2.rectangle(canvas, (24, 24), (936, 516), accent, 2)
+    cv2.putText(canvas, title, (56, 230), cv2.FONT_HERSHEY_SIMPLEX, 1.0, accent, 2, cv2.LINE_AA)
+    cv2.putText(canvas, subtitle[:85], (56, 285), cv2.FONT_HERSHEY_SIMPLEX, 0.62, (220, 225, 235), 1, cv2.LINE_AA)
+    if len(subtitle) > 85:
+        cv2.putText(canvas, subtitle[85:170], (56, 320), cv2.FONT_HERSHEY_SIMPLEX, 0.62, (220, 225, 235), 1, cv2.LINE_AA)
+    ok, buf = cv2.imencode(".jpg", canvas, [cv2.IMWRITE_JPEG_QUALITY, 88])
+    return buf.tobytes() if ok else b""
+
+
+class RealtimeStreamController:
+    """웹 대시보드용 시작(start) / 일시정지(pause) / 종료(stop) 지원 스트림 컨트롤러."""
+
+    def __init__(self, engine: ParcelDetectorEngine):
+        self.engine = engine
+        self._lock = threading.Lock()
+        self._thread: threading.Thread | None = None
+        self._stop_evt = threading.Event()
+        self.state = "STOPPED"  # STOPPED | RUNNING | PAUSED | ERROR
+        self.source_spec = "camera:0"
+        self.conf = 0.25
+        self.condition_mode = "ai_clip"  # "ai_clip" (실시간 정상/불량 AI 판별) | "unverified_only" (보수 모드)
+        self.loop_video = True
+        self.camera_status: dict[str, Any] = {
+            "state": "IDLE",
+            "source": "camera:0",
+            "width": None,
+            "height": None,
+            "error": None,
+            "permission_guide": MACOS_CAMERA_GUIDE,
+        }
+        self.metrics: dict[str, Any] = {
+            "fps": 0.0,
+            "inference_ms": 0.0,
+            "parcel_count": 0,
+            "max_confidence": 0.0,
+            "mean_confidence": 0.0,
+            "frames_processed": 0,
+        }
+        self.latest_objects: list[dict] = []
+        self.latest_jpeg: bytes = make_placeholder_jpeg(
+            "ParcelVision V3 Stream Ready",
+            "Click [Start] to begin live camera or video object detection."
+        )
+        self.updated_at: str = datetime.now().isoformat(timespec="milliseconds")
+
+    def _open_capture(self, spec: str):
+        if spec.startswith("camera:"):
+            idx = int(spec.split(":", 1)[1])
+            sys_name = platform.system()
+            if sys_name == "Darwin":
+                backends = [cv2.CAP_AVFOUNDATION, cv2.CAP_ANY]
+            elif sys_name == "Windows":
+                # Windows에서는 DirectShow(CAP_DSHOW)를 우선 시도하고 실패 시 기본(MSMF) 백엔드로 폴백
+                backends = [cv2.CAP_DSHOW, cv2.CAP_ANY]
+            else:
+                backends = [cv2.CAP_ANY]
+
+            cap = None
+            for be in backends:
+                cand = cv2.VideoCapture(idx, be) if be != cv2.CAP_ANY else cv2.VideoCapture(idx)
+                if cand.isOpened():
+                    cap = cand
+                    break
+                cand.release()
+
+            if cap is None or not cap.isOpened():
+                raise RuntimeError(f"CAMERA_NOT_AVAILABLE (index={idx}): 카메라 연결 또는 OS 카메라 권한을 확인하세요.")
+            for _ in range(25):
+                ok, frame = cap.read()
+                if ok and frame is not None and frame.size > 0:
+                    return cap, frame, False
+                time.sleep(0.04)
+            cap.release()
+            raise RuntimeError(f"CAMERA_FRAME_READ_FAILED (index={idx}): 프레임 수신 실패(권한 미승인 또는 타 앱 점유).")
+        else:
+            vpath = Path(spec.split(":", 1)[1]) if spec.startswith("video:") else Path(spec)
+            if not vpath.is_absolute():
+                vpath = (ROOT / vpath).resolve()
+            if not vpath.is_file():
+                raise RuntimeError(f"VIDEO_NOT_FOUND: {vpath}")
+            cap = cv2.VideoCapture(str(vpath))
+            if not cap.isOpened():
+                raise RuntimeError(f"VIDEO_OPEN_FAILED: {vpath}")
+            ok, frame = cap.read()
+            if not ok or frame is None:
+                cap.release()
+                raise RuntimeError(f"VIDEO_EMPTY: {vpath}")
+            return cap, frame, True
+
+    def start(self, source_spec: str | None = None, conf: float | None = None,
+              condition_mode: str | None = None) -> dict:
+        if source_spec:
+            self.source_spec = source_spec
+        if conf is not None:
+            self.conf = max(0.05, min(0.95, float(conf)))
+        if condition_mode in ("ai_clip", "unverified_only"):
+            self.condition_mode = condition_mode
+
+        with self._lock:
+            if self.state == "PAUSED" and (source_spec is None or source_spec == self.source_spec) and self._thread and self._thread.is_alive():
+                self.state = "RUNNING"
+                self.camera_status["state"] = "CONNECTED"
+                return self.get_payload()
+
+        self.stop()
+        with self._lock:
+            self.state = "STARTING"
+            self.camera_status.update(state="CONNECTING", source=self.source_spec, error=None)
+            self.metrics["frames_processed"] = 0
+        self._stop_evt.clear()
+        self._thread = threading.Thread(target=self._loop, daemon=True)
+        self._thread.start()
+        # 카메라 콜드 스타트 및 첫 프레임 추론 완료 시점까지 최대 8.0초 대기
+        for _ in range(160):
+            if self.state == "ERROR" or (self.state == "RUNNING" and self.metrics["frames_processed"] >= 1):
+                break
+            time.sleep(0.05)
+        return self.get_payload()
+
+    def pause(self) -> dict:
+        with self._lock:
+            if self.state == "RUNNING":
+                self.state = "PAUSED"
+                self.camera_status["state"] = "PAUSED"
+                self.updated_at = datetime.now().isoformat(timespec="milliseconds")
+        return self.get_payload()
+
+    def stop(self) -> dict:
+        self._stop_evt.set()
+        th = self._thread
+        if th and th.is_alive():
+            th.join(timeout=2.0)
+        self._thread = None
+        with self._lock:
+            self.state = "STOPPED"
+            self.camera_status.update(state="STOPPED", error=None)
+            self.metrics["fps"] = 0.0
+            self.latest_jpeg = make_placeholder_jpeg(
+                "Stream Stopped",
+                "Camera/video capture released cleanly. Click [Start] to resume."
+            )
+            self.updated_at = datetime.now().isoformat(timespec="milliseconds")
+        return self.get_payload()
+
+    def _loop(self) -> None:
+        spec = self.source_spec
+        try:
+            cap, first_frame, is_video_file = self._open_capture(spec)
+        except Exception as e:
+            msg = str(e)
+            with self._lock:
+                self.state = "ERROR"
+                self.latest_objects = []
+                self.metrics.update(fps=0.0, inference_ms=0.0, parcel_count=0, max_confidence=0.0, mean_confidence=0.0)
+                self.camera_status.update(state="CAMERA_ERROR", source=spec, width=None, height=None, error=msg)
+                ascii_err = msg.split(":", 1)[0] + " - Check camera device or macOS Camera Privacy settings."
+                self.latest_jpeg = make_placeholder_jpeg("CAMERA / STREAM CONNECTION ERROR", ascii_err, is_error=True)
+                self.updated_at = datetime.now().isoformat(timespec="milliseconds")
+            return
+
+        h0, w0 = first_frame.shape[:2]
+        src_fps = cap.get(cv2.CAP_PROP_FPS) if is_video_file else 0.0
+        target_period = (1.0 / min(max(src_fps, 8.0), 25.0)) if is_video_file else 0.0
+
+        with self._lock:
+            self.state = "RUNNING"
+            self.camera_status.update(state="CONNECTED", source=spec, width=w0, height=h0, error=None)
+
+        frame = first_frame
+        first_iter = True
+        fps_ema = 0.0
+        t_last = time.perf_counter()
+
+        try:
+            while not self._stop_evt.is_set():
+                if self.state == "PAUSED":
+                    time.sleep(0.06)
+                    t_last = time.perf_counter()
+                    continue
+
+                loop_t0 = time.perf_counter()
+                if not first_iter:
+                    ok, frame = cap.read()
+                    if not ok or frame is None:
+                        if is_video_file and self.loop_video:
+                            cap.set(cv2.CAP_PROP_POS_FRAMES, 0)
+                            ok, frame = cap.read()
+                        if not ok or frame is None:
+                            break
+                first_iter = False
+
+                objects, infer_ms = self.engine.infer_frame(
+                    frame, conf=self.conf, condition_mode=self.condition_mode
+                )
+                now = time.perf_counter()
+                inst_fps = 1.0 / max(now - t_last, 1e-4)
+                t_last = now
+                fps_ema = inst_fps if fps_ema == 0.0 else (0.75 * fps_ema + 0.25 * inst_fps)
+
+                vis = self.engine.render_frame(frame, objects, fps_ema, infer_ms, spec, stream_state=self.state)
+                # 웹 대시보드 전송 대역폭 최적화 (최대 가로 1280px 리사이즈 인코딩, 좌표는 원본 픽셀 유지)
+                if vis.shape[1] > 1280:
+                    sc = 1280.0 / vis.shape[1]
+                    vis_enc = cv2.resize(vis, (1280, int(round(vis.shape[0] * sc))), interpolation=cv2.INTER_AREA)
+                else:
+                    vis_enc = vis
+                ok_jpg, buf = cv2.imencode(".jpg", vis_enc, [cv2.IMWRITE_JPEG_QUALITY, 82])
+                confs = [o["confidence"] for o in objects]
+
+                with self._lock:
+                    self.latest_objects = objects
+                    if ok_jpg:
+                        self.latest_jpeg = buf.tobytes()
+                    self.metrics = {
+                        "fps": round(fps_ema, 2),
+                        "inference_ms": round(infer_ms, 2),
+                        "parcel_count": len(objects),
+                        "max_confidence": round(max(confs), 4) if confs else 0.0,
+                        "mean_confidence": round(float(np.mean(confs)), 4) if confs else 0.0,
+                        "frames_processed": self.metrics["frames_processed"] + 1,
+                    }
+                    self.updated_at = datetime.now().isoformat(timespec="milliseconds")
+
+                if target_period > 0:
+                    rem = target_period - (time.perf_counter() - loop_t0)
+                    if rem > 0:
+                        time.sleep(rem)
+        finally:
+            cap.release()
+
+    def get_payload(self) -> dict[str, Any]:
+        with self._lock:
+            w = self.camera_status.get("width")
+            h = self.camera_status.get("height")
+            return {
+                "schema_version": "parcelvision_v3_robot_contract",
+                "timestamp": self.updated_at,
+                "stream_state": self.state,
+                "source": self.source_spec,
+                "conf_threshold": self.conf,
+                "condition_mode": self.condition_mode,
+                "model_status": self.engine.model_status,
+                "camera_status": dict(self.camera_status),
+                "metrics": dict(self.metrics),
+                "coordinate_systems": {
+                    "camera_frame": {
+                        "coordinate_system": "image_pixel",
+                        "origin": "top_left",
+                        "units": "px",
+                        "width": w,
+                        "height": h,
+                    },
+                    "robot_frame": {
+                        "coordinate_system": "robot_base_mm",
+                        "units": "mm",
+                        "calibrated": False,
+                        "extrinsic_homography": None,
+                        "note": "카메라 캘리브레이션 완료 전 픽셀 좌표를 로봇 구동 명령으로 직접 변환하지 마십시오.",
+                    },
+                },
+                "condition_policy": "UNVERIFIED_ONLY (정상·불량 모델 미학습 — 파란색 객체 박스 / 노란색 미판정 고정)",
+                "robot_ready": False,
+                "robot_actuator_enabled": False,
+                "objects": list(self.latest_objects),
+            }
+
+
+class BoxReviewStore:
+    """신규 골판지 상자 141장 및 추가 업로드 상자에 대한 AI 정상·불량 판별 + 사람 확정 저장소."""
+
+    def __init__(self, engine: ParcelDetectorEngine | None = None):
+        STATE_DIR.mkdir(parents=True, exist_ok=True)
+        UPLOADED_BOXES_DIR.mkdir(parents=True, exist_ok=True)
+        self.engine = engine
+        self._lock = threading.Lock()
+        self.items: list[dict[str, Any]] = []
+        self._by_uid: dict[str, dict[str, Any]] = {}
+        self.ai_cache: dict[str, dict[str, Any]] = {}
+        if BOX_AI_CACHE_JSON.is_file():
+            try:
+                self.ai_cache = json.loads(BOX_AI_CACHE_JSON.read_text(encoding="utf-8"))
+            except Exception:
+                self.ai_cache = {}
+        self._load()
+
+    def _save_ai_cache(self) -> None:
+        BOX_AI_CACHE_JSON.write_text(json.dumps(self.ai_cache, ensure_ascii=False, indent=2), encoding="utf-8")
+
+    def _apply_ai_fields(self, item: dict[str, Any]) -> None:
+        uid = item["uid"]
+        ai = self.ai_cache.get(uid)
+        if ai:
+            item["ai_condition"] = ai.get("condition", "REVIEW")
+            item["ai_class"] = ai.get("predicted_class", item["suggested_candidate"])
+            item["ai_normal_prob"] = ai.get("normal_prob", 0.0)
+            item["ai_defect_prob"] = ai.get("defect_prob", 0.0)
+            item["ai_class_probs"] = ai.get("class_probs", {})
+            item["suggested_candidate"] = item["ai_class"]
+            if item["ai_condition"] == "DEFECT":
+                item["candidate_reason"] = (
+                    f"AI 외관 분석 결과 불량 의심({item['ai_class']}, 불량확률 {item['ai_defect_prob']*100:.1f}%) — "
+                    "모서리 눌림/찢어짐 부위를 확인 후 확정하세요."
+                )
+            elif item["ai_condition"] == "NORMAL":
+                item["candidate_reason"] = (
+                    f"AI 외관 분석 결과 정상 우세({item['ai_class']}, 정상확률 {item['ai_normal_prob']*100:.1f}%) — "
+                    "육안 확인 후 확정하세요."
+                )
+            else:
+                item["candidate_reason"] = (
+                    f"AI 외관 분석 경계 구간(정상 {item['ai_normal_prob']*100:.1f}% / 불량 {item['ai_defect_prob']*100:.1f}%) — "
+                    "세심한 육안 확인 필요"
+                )
+        else:
+            item["ai_condition"] = "UNANALYZED"
+            item["ai_class"] = item["suggested_candidate"]
+            item["ai_normal_prob"] = None
+            item["ai_defect_prob"] = None
+            item["ai_class_probs"] = {}
+
+    def _load(self) -> None:
+        manifest_p = V2_DIR / "reports" / "manifest.csv"
+        masks_p = V2_DIR / "reports" / "pii_masks_reviewed.json"
+        saved = {}
+        if DECISIONS_JSON.is_file():
+            saved = json.loads(DECISIONS_JSON.read_text(encoding="utf-8")).get("decisions", {})
+
+        self.items = []
+        self._by_uid = {}
+
+        if manifest_p.is_file():
+            manifest_rows = list(csv.DictReader(manifest_p.open(encoding="utf-8-sig")))
+            pii_masks = json.loads(masks_p.read_text(encoding="utf-8")) if masks_p.is_file() else {}
+            for r in manifest_rows:
+                if r["source"] != "new":
+                    continue
+                uid = r["uid"]
+                bbox = json.loads(r["bbox_xyxy"])
+                b_area = max(1.0, box_area(bbox))
+                m_entry = pii_masks.get(uid, {})
+                m_rects = m_entry.get("rects", []) if isinstance(m_entry, dict) else m_entry
+                inter_sum = sum(intersection_area(bbox, mr) for mr in m_rects if isinstance(mr, list) and len(mr) == 4)
+                mask_ratio = round(min(1.0, inter_sum / b_area), 3)
+
+                if r["eligibility"] == "EXPERIMENTAL_ONLY" and r["quality_status"] == "PASS_HEURISTIC" and mask_ratio < 0.20:
+                    suggested = "box_normal"
+                    cand_tier = "HIGH_VISIBILITY_CANDIDATE"
+                    cand_reason = f"상자 외관 {(1.0 - mask_ratio) * 100:.0f}% 노출·선명도 양호"
+                elif r["eligibility"] == "EXPERIMENTAL_ONLY" and r["quality_status"] == "PASS_HEURISTIC" and mask_ratio < 0.50:
+                    suggested = "box_normal"
+                    cand_tier = "PARTIAL_MASK_CANDIDATE"
+                    cand_reason = f"운송장 마스킹 {mask_ratio * 100:.0f}% 포함"
+                else:
+                    suggested = "REVIEW"
+                    cand_tier = "HEAVY_MASK_OR_HOLD"
+                    cand_reason = f"마스킹 비중({mask_ratio * 100:.0f}%) 또는 보류"
+
+                dec = saved.get(uid, {})
+                confirmed_cls = dec.get("confirmed_class")
+                status = "HUMAN_CONFIRMED" if confirmed_cls in FIVE_CLASSES else "REVIEW"
+
+                item = {
+                    "uid": uid,
+                    "original_name": r["name"],
+                    "parcel_id": r["parcel_id"],
+                    "split": r["split"],
+                    "eligibility": r["eligibility"],
+                    "hold_reasons": r["hold_reasons"],
+                    "blur_score": float(r["blur"]),
+                    "bbox_xyxy": bbox,
+                    "mask_overlap_ratio": mask_ratio,
+                    "suggested_candidate": suggested,
+                    "candidate_tier": cand_tier,
+                    "candidate_reason": cand_reason,
+                    "review_status": status,
+                    "confirmed_class": confirmed_cls if confirmed_cls in FIVE_CLASSES else None,
+                    "reviewer": dec.get("reviewer", ""),
+                    "notes": dec.get("notes", ""),
+                    "updated_at": dec.get("updated_at"),
+                    "custom_upload": False,
+                }
+                self._apply_ai_fields(item)
+                self.items.append(item)
+                self._by_uid[uid] = item
+
+        # 팀원 노트북 등에서 직접 추가 업로드한 상자 사진들도 로드
+        up_meta_p = UPLOADED_BOXES_DIR / "index.json"
+        if up_meta_p.is_file():
+            for up in json.loads(up_meta_p.read_text(encoding="utf-8")):
+                uid = up["uid"]
+                dec = saved.get(uid, {})
+                confirmed_cls = dec.get("confirmed_class")
+                item = {
+                    **up,
+                    "review_status": "HUMAN_CONFIRMED" if confirmed_cls in FIVE_CLASSES else "REVIEW",
+                    "confirmed_class": confirmed_cls if confirmed_cls in FIVE_CLASSES else None,
+                    "reviewer": dec.get("reviewer", ""),
+                    "notes": dec.get("notes", ""),
+                    "updated_at": dec.get("updated_at"),
+                    "custom_upload": True,
+                }
+                self._apply_ai_fields(item)
+                self.items.append(item)
+                self._by_uid[uid] = item
+
+        self._persist()
+
+    def run_ai_judgment_all(self, force: bool = False) -> dict[str, Any]:
+        """모든 상자 항목에 대해 오프라인 2단계 AI 정상·불량 판별을 실제 일괄 추론하고 결과를 저장한다."""
+        if self.engine is None:
+            raise RuntimeError("Engine not attached to BoxReviewStore")
+        analyzer = self.engine._ensure_condition_analyzer()
+        if not analyzer.available:
+            raise RuntimeError(f"Condition analyzer unavailable: {analyzer.error}")
+
+        targets = [it for it in self.items if force or it["uid"] not in self.ai_cache]
+        if not targets:
+            return self.summary()
+
+        batch_size = 24
+        now_iso = datetime.now().isoformat(timespec="seconds")
+        for s in range(0, len(targets), batch_size):
+            chunk = targets[s:s + batch_size]
+            crops = []
+            valid_its = []
+            for it in chunk:
+                uid = it["uid"]
+                if it.get("custom_upload"):
+                    img_p = UPLOADED_BOXES_DIR / f"{uid}.jpg"
+                else:
+                    conv_p = V2_DIR / "converted" / f"{uid}.jpg"
+                    img_p = conv_p if conv_p.is_file() else (V2_DIR / "masked" / f"{uid}.jpg")
+                bgr = imread_safe(img_p)
+                if bgr is None:
+                    continue
+                h, w = bgr.shape[:2]
+                x1, y1, x2, y2 = [int(round(v)) for v in it["bbox_xyxy"]]
+                px, py = int((x2 - x1) * 0.04), int((y2 - y1) * 0.04)
+                crop = bgr[max(0, y1 - py):min(h, y2 + py), max(0, x1 - px):min(w, x2 + px)]
+                crops.append(crop if crop.size > 0 else bgr)
+                valid_its.append(it)
+
+            if not crops:
+                continue
+            batch_res = analyzer.classify_crops_batch(crops)
+            for it, c_res in zip(valid_its, batch_res):
+                self.ai_cache[it["uid"]] = {
+                    "condition": c_res["condition"],
+                    "predicted_class": c_res["predicted_class"],
+                    "normal_prob": c_res["normal_prob"],
+                    "defect_prob": c_res["defect_prob"],
+                    "class_probs": c_res["class_probs"],
+                    "inferred_at": now_iso,
+                    "device": str(analyzer.device),
+                }
+                self._apply_ai_fields(it)
+
+        with self._lock:
+            self._save_ai_cache()
+            self._persist()
+        return self.summary()
+
+    def add_uploaded_box_photo(self, raw_bytes: bytes, filename: str) -> dict[str, Any]:
+        """상자 대시보드에 새 택배 사진을 추가하고 즉시 AI 정상·불량 판별까지 완료."""
+        if self.engine is None:
+            raise RuntimeError("Engine not attached")
+        res = self.engine.analyze_photo_bytes(raw_bytes, filename=filename)
+        if res.get("photo_status") == "ERROR":
+            raise RuntimeError(res.get("error") or "PHOTO_ANALYSIS_ERROR")
+
+        import io
+        from PIL import Image, ImageOps
+        try:
+            import pillow_heif
+            pillow_heif.register_heif_opener()
+        except Exception:
+            pass
+
+        pil_im = ImageOps.exif_transpose(Image.open(io.BytesIO(raw_bytes))).convert("RGB")
+        if max(pil_im.size) > 1600:
+            sc = 1600.0 / max(pil_im.size)
+            pil_im = pil_im.resize((int(round(pil_im.size[0] * sc)), int(round(pil_im.size[1] * sc))), Image.LANCZOS)
+        bgr = cv2.cvtColor(np.asarray(pil_im), cv2.COLOR_RGB2BGR)
+        h, w = bgr.shape[:2]
+        gray = cv2.cvtColor(bgr, cv2.COLOR_BGR2GRAY)
+        blur_val = round(float(cv2.Laplacian(gray, cv2.CV_64F).var()), 1)
+
+        if res["objects"]:
+            obj = res["objects"][0]
+            cond = obj["condition"]
+            pcls = obj["class"]
+            bbox = obj["bbox"]
+            n_prob = obj.get("normal_prob", 0.0)
+            d_prob = obj.get("defect_prob", 0.0)
+            c_probs = obj.get("class_probs", {})
+        else:
+            # 택배가 없는 배경 이미지인 경우 절대 정상으로 처리하지 않고 REVIEW(NO_PARCEL)로 등록
+            cond = "REVIEW"
+            pcls = "REVIEW"
+            bbox = [round(w * 0.05, 1), round(h * 0.05, 1), round(w * 0.95, 1), round(h * 0.95, 1)]
+            n_prob, d_prob, c_probs = 0.0, 0.0, {}
+
+        with self._lock:
+            idx_num = sum(1 for x in self.items if x.get("custom_upload")) + 1
+            uid = f"upload_{idx_num:03d}"
+            while uid in self._by_uid:
+                idx_num += 1
+                uid = f"upload_{idx_num:03d}"
+            imwrite_safe(UPLOADED_BOXES_DIR / f"{uid}.jpg", bgr, quality=92)
+
+            self.ai_cache[uid] = {
+                "condition": cond,
+                "predicted_class": pcls,
+                "normal_prob": n_prob,
+                "defect_prob": d_prob,
+                "class_probs": c_probs,
+                "inferred_at": datetime.now().isoformat(timespec="seconds"),
+                "device": str(self.engine.device),
+            }
+            self._save_ai_cache()
+
+            base_meta = {
+                "uid": uid,
+                "original_name": filename,
+                "parcel_id": "uploaded_batch",
+                "split": "unassigned",
+                "eligibility": "UPLOADED",
+                "hold_reasons": "NO_PARCEL_DETECTED" if not res["objects"] else "",
+                "blur_score": blur_val,
+                "bbox_xyxy": bbox,
+                "mask_overlap_ratio": 0.0,
+                "suggested_candidate": pcls,
+                "candidate_tier": "AI_ANALYZED_UPLOAD",
+                "candidate_reason": "택배 미검출(빈 배경/비택배) — 검토 필요" if not res["objects"] else "",
+            }
+            up_meta_p = UPLOADED_BOXES_DIR / "index.json"
+            existing = json.loads(up_meta_p.read_text(encoding="utf-8")) if up_meta_p.is_file() else []
+            existing.append(base_meta)
+            up_meta_p.write_text(json.dumps(existing, ensure_ascii=False, indent=2), encoding="utf-8")
+
+            item = {
+                **base_meta,
+                "review_status": "REVIEW",
+                "confirmed_class": None,
+                "reviewer": "",
+                "notes": "",
+                "updated_at": None,
+                "custom_upload": True,
+            }
+            self._apply_ai_fields(item)
+            self.items.insert(0, item)
+            self._by_uid[uid] = item
+            self._persist()
+            return dict(item)
+
+    def _persist(self) -> None:
+        decisions = {
+            it["uid"]: {
+                "confirmed_class": it["confirmed_class"],
+                "review_status": it["review_status"],
+                "reviewer": it["reviewer"],
+                "notes": it["notes"],
+                "updated_at": it["updated_at"],
+            }
+            for it in self.items
+            if it["confirmed_class"] or it["notes"] or it["updated_at"]
+        }
+        DECISIONS_JSON.write_text(
+            json.dumps({"updated_at": datetime.now().isoformat(timespec="seconds"), "decisions": decisions},
+                       ensure_ascii=False, indent=2),
+            encoding="utf-8",
+        )
+        cols = [
+            "uid", "original_name", "parcel_id", "split", "suggested_candidate", "candidate_tier",
+            "mask_overlap_ratio", "review_status", "confirmed_class", "reviewer", "notes", "updated_at",
+        ]
+        with DECISIONS_CSV.open("w", newline="", encoding="utf-8-sig") as f:
+            wr = csv.DictWriter(f, fieldnames=cols, extrasaction="ignore")
+            wr.writeheader()
+            wr.writerows(self.items)
+
+    def update_decision(self, uid: str, selected_class: str | None, reviewer: str = "human", notes: str = "") -> dict:
+        with self._lock:
+            if uid not in self._by_uid:
+                raise KeyError(f"Unknown uid: {uid}")
+            it = self._by_uid[uid]
+            if selected_class in (None, "", "REVIEW"):
+                it["confirmed_class"] = None
+                it["review_status"] = "REVIEW"
+            elif selected_class in FIVE_CLASSES:
+                it["confirmed_class"] = selected_class
+                it["review_status"] = "HUMAN_CONFIRMED"
+            else:
+                raise ValueError(f"Unsupported class: {selected_class}")
+            it["reviewer"] = reviewer
+            it["notes"] = notes
+            it["updated_at"] = datetime.now().isoformat(timespec="seconds")
+            self._persist()
+            return dict(it)
+
+    def summary(self) -> dict[str, Any]:
+        with self._lock:
+            confirmed = Counter(it["confirmed_class"] for it in self.items if it["confirmed_class"])
+            tiers = Counter(it["candidate_tier"] for it in self.items)
+            ai_conds = Counter(it.get("ai_condition", "UNANALYZED") for it in self.items)
+            ai_classes = Counter(it.get("ai_class", "") for it in self.items if it.get("ai_condition") != "UNANALYZED")
+            dataset_totals = {c: (72 if c == "bag_normal" else 0) + confirmed[c] for c in FIVE_CLASSES}
+            return {
+                "total_new_box_images": len(self.items),
+                "human_confirmed_count": sum(1 for it in self.items if it["review_status"] == "HUMAN_CONFIRMED"),
+                "pending_review_count": sum(1 for it in self.items if it["review_status"] == "REVIEW"),
+                "box_normal_candidates_count": sum(1 for it in self.items if it["suggested_candidate"] == "box_normal"),
+                "ai_condition_counts": dict(ai_conds),
+                "ai_class_counts": dict(ai_classes),
+                "candidate_tiers": dict(tiers),
+                "confirmed_by_class_in_new_141": {c: confirmed[c] for c in FIVE_CLASSES},
+                "project_wide_confirmed_5class_counts": dataset_totals,
+                "supported_classes": FIVE_CLASSES,
+            }

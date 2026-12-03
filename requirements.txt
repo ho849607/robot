@@ -1,0 +1,12 @@
+torch>=2.2
+torchvision>=0.17
+ultralytics>=8.3.0
+opencv-python>=4.8
+numpy>=1.24,<3
+Pillow>=10.0
+pillow-heif>=0.16
+ImageHash>=4.3
+open-clip-torch>=2.24
+matplotlib>=3.7
+PyYAML>=6.0
+pandas>=2.0
