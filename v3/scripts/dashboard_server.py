@@ -137,16 +137,10 @@ pre{background:#070b14;border:1px solid var(--border);border-radius:8px;padding:
 
         <div id="camErrBox" class="alert err hidden"></div>
 
-        <div style="font-size:12px;color:var(--muted);margin:8px 0">실시간 원본 영상 — AI 분석과 독립적으로 갱신됩니다.</div>
         <div class="video-wrap">
-          <img id="liveImg" src="/api/frame.jpg" alt="ParcelVision Live Stream">
+          <img id="liveImg" src="/api/frame.jpg" alt="실시간 택배 검사 및 정상·불량 표시">
         </div>
         <div style="font-size:12px;color:var(--muted);margin:10px 0" id="analysisStatus">AI 분석 결과 대기 중</div>
-        <div class="video-wrap">
-          <img id="analysisImg" src="/api/analysis.jpg" alt="최근 분석된 프레임 및 정상·불량 표시">
-        </div>
-        <small style="color:var(--muted)">아래 영상은 실제 분석한 프레임입니다. 이전 판정을 새 영상에 덮어씌우지 않습니다.</small>
-
         <details style="margin-top:10px;font-size:12px;color:var(--muted)">
           <summary style="cursor:pointer;color:#93c5fd;font-weight:600">OS별 카메라 권한 안내 (macOS / Windows) 및 색상 범례</summary>
           <div style="padding:8px 4px;line-height:1.55">
@@ -309,7 +303,7 @@ pre{background:#070b14;border:1px solid var(--border);border-radius:8px;padding:
 
 <script>
 let lastPayload = null;
-let lastAnalysisSeq = null, pollingStatus = false;
+let pollingStatus = false;
 let allRevItems = [], filteredRev = [], revIdx = 0, revSummary = null;
 
 function switchTab(t){
@@ -386,18 +380,13 @@ function renderStatus(d){
   document.getElementById('kpiFps').textContent = (mt.fps ?? 0).toFixed(1);
   document.getElementById('kpiMs').textContent = (mt.inference_ms ?? 0).toFixed(1);
   document.getElementById('kpiAiFps').textContent = (mt.analysis_fps ?? 0).toFixed(1);
-  const seq = d.analysis_sequence;
-  if(seq !== undefined && seq !== lastAnalysisSeq){
-    lastAnalysisSeq = seq;
-    document.getElementById('analysisImg').src = '/api/analysis.jpg?seq=' + encodeURIComponent(seq);
-  }
   const age = d.analysis_age_ms;
   const state = d.analysis_state || 'IDLE';
   const analysisStatus = document.getElementById('analysisStatus');
-  analysisStatus.textContent = state === 'RESULT'
-    ? '최근 분석 프레임 · 촬영 후 ' + ((age || 0) / 1000).toFixed(2) + '초 경과 (현재 영상과 다를 수 있음)'
-    : 'AI 분석 상태: ' + state + (mt.analysis_error ? ' · ' + mt.analysis_error : '');
-  if(state === 'RESULT' && age > 1500) analysisStatus.textContent += ' · 최신 판정 대기 중';
+  analysisStatus.textContent = mt.displaying_analyzed_frame
+    ? '판정 완료 프레임 · 촬영 후 ' + ((age || 0) / 1000).toFixed(2) + '초'
+    : (state === 'ERROR' ? 'AI 분석 오류 · ' + (mt.analysis_error || '모델 확인 필요') : '현재 영상 · 최신 판정 대기 (' + d.stream_state + ')');
+
   document.getElementById('kpiConf').textContent = (mt.max_confidence ?? 0).toFixed(2);
 
   const hcm = document.getElementById('hdrCondMode');
@@ -410,8 +399,8 @@ function renderStatus(d){
   }
 
   const tb = document.getElementById('detTbody');
-  if(!d.objects || !d.objects.length){
-    tb.innerHTML = '<tr><td colspan="6" style="color:var(--muted)">검출된 택배 없음</td></tr>';
+  if(!mt.displaying_analyzed_frame || !d.objects || !d.objects.length){
+    tb.innerHTML = '<tr><td colspan="6" style="color:var(--muted)">' + (mt.displaying_analyzed_frame ? '검출된 택배 없음' : '최신 판정 대기 중') + '</td></tr>';
   } else {
     tb.innerHTML = d.objects.map(o => {
       const bcls = o.condition==='NORMAL' ? 'b-done' : (o.condition==='DEFECT' ? 'b-def' : 'b-rev');
@@ -639,6 +628,8 @@ function renderRevList(){
     if(it.confirmed_class){
       const isDef = ['bag_tear','box_dent','box_tear','box_orientation'].includes(it.confirmed_class);
       b = `<span class="badge-sm ${isDef?'b-def':'b-done'}">확정: ${it.confirmed_class}</span>`;
+    } else if(it.ai_condition === 'UNANALYZED'){
+      b = '<span class="badge-sm">미분석</span>';
     } else if(it.ai_condition === 'DEFECT'){
       b = `<span class="badge-sm b-def">🚨 불량의심: ${it.ai_class}${it.ai_class==='box_orientation' ? '' : ` (${((it.ai_defect_prob||0)*100).toFixed(0)}%)`}</span>`;
     } else if(it.ai_condition === 'NORMAL'){
@@ -685,7 +676,13 @@ function renderCurrentRev(){
   const it = filteredRev[revIdx];
   document.getElementById('revTitle').textContent = `[${revIdx+1}/${filteredRev.length}] ${it.uid} — ${it.original_name} (${it.parcel_id})`;
   const cb = document.getElementById('candBanner');
-  if(it.ai_condition === 'DEFECT'){
+  if(it.ai_condition === 'UNANALYZED'){
+    cb.className = 'alert info';
+    cb.style.borderColor = '#64748b';
+    cb.style.background = '';
+    cb.style.color = '';
+    cb.textContent = 'AI 미분석 — 상단 전체 상자 AI 재판별을 실행하거나 직접 정상/불량을 확정하세요.';
+  } else if(it.ai_condition === 'DEFECT'){
     cb.className = 'alert err';
     cb.style.borderColor = '#ef4444';
     cb.style.background = 'rgba(239,68,68,.16)';
@@ -719,7 +716,7 @@ function renderCurrentRev(){
     return `<div class="prob-row">
       <span style="width:175px">${labelsKo[k]}</span>
       <div class="prob-bar-bg"><div class="prob-bar-fg" style="width:${pct}%;background:${col}"></div></div>
-      <b style="width:44px;text-align:right">${pct}%</b>
+      <b style="width:44px;text-align:right">${it.ai_condition === 'UNANALYZED' ? '—' : pct + '%'} </b>
     </div>`;
   }).join('');
 
