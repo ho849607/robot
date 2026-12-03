@@ -660,7 +660,7 @@ class RealtimeStreamController:
         self.analysis_sequence += 1
         self.analysis_jpeg = make_placeholder_jpeg(state, "No current inspection result.")
         self.metrics.update(inference_ms=0.0, analysis_fps=0.0, parcel_count=0,
-                            max_confidence=0.0, mean_confidence=0.0)
+                            max_confidence=0.0, mean_confidence=0.0, analysis_error=None)
 
     def start(self, source_spec: str | None = None, conf: float | None = None,
               condition_mode: str | None = None) -> dict:
@@ -928,7 +928,7 @@ class BoxReviewStore:
                 self.ai_cache = json.loads(BOX_AI_CACHE_JSON.read_text(encoding="utf-8"))
                 # Old cache has no pose result and must never yield NORMAL.
                 self.ai_cache = {uid: result for uid, result in self.ai_cache.items()
-                                 if result.get("policy_version") == "orientation-v1"}
+                                 if result.get("policy_version") == "orientation-v2"}
             except Exception:
                 self.ai_cache = {}
         self._load()
@@ -946,6 +946,8 @@ class BoxReviewStore:
             item["ai_defect_prob"] = ai.get("defect_prob", 0.0)
             item["ai_class_probs"] = ai.get("class_probs", {})
             item["ai_orientation"] = ai.get("orientation", "unknown")
+            for key in ("appearance_condition", "appearance_class", "defect_reasons", "damage_regions", "analyzed_regions", "decision_reasons"):
+                item[key] = ai.get(key)
             item["suggested_candidate"] = item["ai_class"]
             if item["ai_condition"] == "DEFECT":
                 item["candidate_reason"] = (
@@ -1090,7 +1092,8 @@ class BoxReviewStore:
                 "defect_prob": c_res.get("defect_prob", 0.0),
                 "class_probs": c_res.get("class_probs", {}),
                 "orientation": c_res.get("orientation", "unknown"),
-                "policy_version": "orientation-v1",
+                **{k: c_res[k] for k in ("appearance_condition", "appearance_class", "defect_reasons", "damage_regions", "analyzed_regions", "decision_reasons") if k in c_res},
+                "policy_version": "orientation-v2",
                 "inferred_at": now_iso,
                 "device": str(analyzer.device),
             }
@@ -1156,7 +1159,8 @@ class BoxReviewStore:
                 "defect_prob": d_prob,
                 "class_probs": c_probs,
                 "orientation": obj.get("orientation", "unknown") if res["objects"] else "unknown",
-                "policy_version": "orientation-v1",
+                **({k: obj[k] for k in ("appearance_condition", "appearance_class", "defect_reasons", "damage_regions", "analyzed_regions", "decision_reasons") if k in obj} if res["objects"] else {}),
+                "policy_version": "orientation-v2",
                 "inferred_at": datetime.now().isoformat(timespec="seconds"),
                 "device": str(self.engine.device),
             }
