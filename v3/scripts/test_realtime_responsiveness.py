@@ -103,6 +103,11 @@ class RealtimeTests(unittest.TestCase):
         changed = {**obj, "condition": "REVIEW", "condition_class": "box_normal", "defect_reasons": []}
         with self.ctrl._lock:
             self.ctrl._publish_live_review_locked(self.ctrl._collect_live_review(frame, [changed]))
+            self.assertEqual(len(self.ctrl._live_review), 1)
+            # Simulate passing the duplicate cooldown without sleeping.
+            old = self.ctrl._live_review_signatures[0]
+            self.ctrl._live_review_signatures[0] = (old[0], old[1], old[2] - 2.0)
+            self.ctrl._publish_live_review_locked(self.ctrl._collect_live_review(frame, [changed]))
         self.assertEqual(len(self.ctrl.get_live_review()["records"]), 2)
         self.assertEqual(self.ctrl.get_live_review()["records"][0]["condition"], "REVIEW")
 
