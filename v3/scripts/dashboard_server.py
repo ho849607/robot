@@ -137,9 +137,15 @@ pre{background:#070b14;border:1px solid var(--border);border-radius:8px;padding:
 
         <div id="camErrBox" class="alert err hidden"></div>
 
+        <div style="font-size:12px;color:var(--muted);margin:8px 0">실시간 원본 영상 — AI 분석과 독립적으로 갱신됩니다.</div>
         <div class="video-wrap">
           <img id="liveImg" src="/api/frame.jpg" alt="ParcelVision Live Stream">
         </div>
+        <div style="font-size:12px;color:var(--muted);margin:10px 0" id="analysisStatus">AI 분석 결과 대기 중</div>
+        <div class="video-wrap">
+          <img id="analysisImg" src="/api/analysis.jpg" alt="최근 분석된 프레임 및 정상·불량 표시">
+        </div>
+        <small style="color:var(--muted)">아래 영상은 실제 분석한 프레임입니다. 이전 판정을 새 영상에 덮어씌우지 않습니다.</small>
 
         <details style="margin-top:10px;font-size:12px;color:var(--muted)">
           <summary style="cursor:pointer;color:#93c5fd;font-weight:600">OS별 카메라 권한 안내 (macOS / Windows) 및 색상 범례</summary>
@@ -157,7 +163,8 @@ pre{background:#070b14;border:1px solid var(--border);border-radius:8px;padding:
           <h2>실시간 성능 및 연결 지표</h2>
           <div class="kpis">
             <div class="kpi"><div class="lbl">인식된 택배 수</div><div id="kpiCount" class="val" style="color:#60a5fa">0</div></div>
-            <div class="kpi"><div class="lbl">실시간 FPS</div><div id="kpiFps" class="val">0.0</div></div>
+            <div class="kpi"><div class="lbl">카메라 표시 FPS</div><div id="kpiFps" class="val">0.0</div></div>
+            <div class="kpi"><div class="lbl">AI 분석 FPS</div><div id="kpiAiFps" class="val">0.0</div></div>
             <div class="kpi"><div class="lbl">추론 시간 (ms)</div><div id="kpiMs" class="val">0.0</div></div>
             <div class="kpi"><div class="lbl">최고 Confidence</div><div id="kpiConf" class="val" style="color:var(--yellow)">0.00</div></div>
           </div>
@@ -302,6 +309,7 @@ pre{background:#070b14;border:1px solid var(--border);border-radius:8px;padding:
 
 <script>
 let lastPayload = null;
+let lastAnalysisSeq = null, pollingStatus = false;
 let allRevItems = [], filteredRev = [], revIdx = 0, revSummary = null;
 
 function switchTab(t){
@@ -343,11 +351,7 @@ async function sendCtrl(action){
   });
   const data = await res.json();
   renderStatus(data);
-  if(action === 'start'){
-    attachStream();
-  } else {
-    document.getElementById('liveImg').src = '/api/frame.jpg?t=' + Date.now();
-  }
+  // Keep one MJPEG connection across start, pause and stop.
 }
 
 function renderStatus(d){
@@ -381,6 +385,19 @@ function renderStatus(d){
   document.getElementById('kpiCount').textContent = mt.parcel_count ?? 0;
   document.getElementById('kpiFps').textContent = (mt.fps ?? 0).toFixed(1);
   document.getElementById('kpiMs').textContent = (mt.inference_ms ?? 0).toFixed(1);
+  document.getElementById('kpiAiFps').textContent = (mt.analysis_fps ?? 0).toFixed(1);
+  const seq = d.analysis_sequence;
+  if(seq !== undefined && seq !== lastAnalysisSeq){
+    lastAnalysisSeq = seq;
+    document.getElementById('analysisImg').src = '/api/analysis.jpg?seq=' + encodeURIComponent(seq);
+  }
+  const age = d.analysis_age_ms;
+  const state = d.analysis_state || 'IDLE';
+  const analysisStatus = document.getElementById('analysisStatus');
+  analysisStatus.textContent = state === 'RESULT'
+    ? '최근 분석 프레임 · 촬영 후 ' + ((age || 0) / 1000).toFixed(2) + '초 경과 (현재 영상과 다를 수 있음)'
+    : 'AI 분석 상태: ' + state + (mt.analysis_error ? ' · ' + mt.analysis_error : '');
+  if(state === 'RESULT' && age > 1500) analysisStatus.textContent += ' · 최신 판정 대기 중';
   document.getElementById('kpiConf').textContent = (mt.max_confidence ?? 0).toFixed(2);
 
   const hcm = document.getElementById('hdrCondMode');
@@ -402,7 +419,7 @@ function renderStatus(d){
       return `
       <tr>
         <td><b>#${o.object_id}</b></td>
-        <td><b>${o.class}</b></td>
+        <td><b>${o.condition_class || o.class}</b></td>
         <td>${o.confidence.toFixed(3)}</td>
         <td><b>(${o.center_x.toFixed(1)}, ${o.center_y.toFixed(1)}) px</b></td>
         <td style="color:var(--muted)">uncalibrated (robot_ready: false)</td>
@@ -414,14 +431,13 @@ function renderStatus(d){
 }
 
 async function pollStatus(){
+  if(pollingStatus) return;
+  pollingStatus = true;
   try{
-    const r = await fetch('/api/status');
+    const r = await fetch('/api/status', {cache:'no-store'});
     const d = await r.json();
     renderStatus(d);
-    if(d.stream_state !== 'RUNNING'){
-      document.getElementById('liveImg').src = '/api/frame.jpg?t=' + Date.now();
-    }
-  }catch(e){}
+  }catch(e){}finally{pollingStatus = false;}
 }
 
 function copyJson(){
@@ -770,7 +786,7 @@ window.addEventListener('keydown', e => {
   await loadSources();
   await pollStatus();
   attachStream();
-  setInterval(pollStatus, 750);
+  setInterval(pollStatus, 350);
 })();
 </script>
 </body>
@@ -828,14 +844,21 @@ def make_handler(controller: RealtimeStreamController, review_store: BoxReviewSt
                 self._send_json({"sources": build_sources_list()})
             elif u.path == "/api/frame.jpg":
                 self._send_bytes(controller.latest_jpeg, "image/jpeg")
+            elif u.path == "/api/analysis.jpg":
+                self._send_bytes(controller.analysis_jpeg, "image/jpeg")
             elif u.path == "/api/stream.mjpg":
                 self.send_response(200)
                 self.send_header("Content-Type", "multipart/x-mixed-replace; boundary=frame")
                 self.send_header("Cache-Control", "no-store")
                 self.end_headers()
                 try:
+                    previous = None
                     while True:
                         jpg = controller.latest_jpeg
+                        if jpg is previous:
+                            time.sleep(0.02)
+                            continue
+                        previous = jpg
                         hdr = (
                             b"--frame\r\nContent-Type: image/jpeg\r\nContent-Length: "
                             + str(len(jpg)).encode("ascii")
@@ -843,8 +866,8 @@ def make_handler(controller: RealtimeStreamController, review_store: BoxReviewSt
                         )
                         self.wfile.write(hdr + jpg + b"\r\n")
                         self.wfile.flush()
-                        time.sleep(0.08)
-                except (BrokenPipeError, ConnectionResetError):
+                        time.sleep(0.025)
+                except (BrokenPipeError, ConnectionResetError, TimeoutError):
                     return
             elif u.path == "/api/review/items":
                 self._send_json({"summary": review_store.summary(), "items": review_store.items})
@@ -966,9 +989,7 @@ def main():
     engine._ensure_condition_analyzer()
     controller = RealtimeStreamController(engine)
     review_store = BoxReviewStore(engine=engine)
-    # 상자 목록이 존재하고 아직 AI 판별 캐시가 비어 있으면 서버 시작 시 자동으로 일괄 AI 판별 수행
-    if review_store.items and any(it.get("ai_condition") == "UNANALYZED" for it in review_store.items):
-        review_store.run_ai_judgment_all(force=False)
+    # Batch inspection is explicit in the review tab; never block camera startup on 141 photos.
 
     if args.autostart and args.autostart.lower() != "none":
         controller.start(source_spec=args.autostart)
