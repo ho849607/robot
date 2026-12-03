@@ -250,10 +250,29 @@ pre{background:#070b14;border:1px solid var(--border);border-radius:8px;padding:
     <div class="card" style="margin-bottom:14px">
       <h2>실시간 카메라 판정 연동 <span id="liveReviewStatus" class="pill">대기 중</span></h2>
       <div style="font-size:12px;color:var(--muted);margin-bottom:10px">실시간에서 실제 분석한 상자 영역과 동일한 판정을 자동 표시합니다. 최근 최대 12건의 세션 기록이며 기존 141장과 별도입니다. 서버 종료 시 사라집니다.</div>
-      <div id="liveReviewList" style="display:flex;gap:10px;overflow-x:auto;padding-bottom:4px"></div>
+      <div style="display:flex;gap:8px;align-items:center;margin-bottom:10px">
+        <button class="btn start" onclick="setReviewView('live')">실시간 검사 이력</button>
+        <button class="btn" onclick="setReviewView('dataset')">기존 사진 데이터 검토</button>
+      </div>
+      <div id="liveReviewPanel">
+        <div style="display:flex;gap:8px;flex-wrap:wrap;margin-bottom:12px;align-items:center">
+          <span id="liveReviewCounts"></span>
+          <select id="liveReviewFilter" onchange="renderLiveReview()">
+            <option value="all">전체 검사</option><option value="NORMAL">정상</option>
+            <option value="DEFECT">불량 의심</option><option value="REVIEW">검토 필요</option><option value="ERROR">오류</option>
+          </select>
+          <button class="btn" onclick="clearLiveReview()">현재 검사 이력 지우기</button>
+        </div>
+        <div class="grid-dash" style="grid-template-columns:minmax(0,1fr) minmax(0,1.5fr)">
+          <div style="max-height:58vh;overflow:auto">
+            <table><thead><tr><th>검사 ID</th><th>시간</th><th>판정</th></tr></thead><tbody id="liveReviewList"></tbody></table>
+          </div>
+          <div id="liveReviewDetail" style="min-width:0;color:var(--muted)">왼쪽 검사 기록을 선택하면 실제 판정 사진과 근거가 표시됩니다.</div>
+        </div>
+      </div>
     </div>
 
-    <div class="rev-layout">
+    <div id="datasetReviewPanel" class="rev-layout hidden">
       <div class="card">
         <h2>
           <span>상자 목록 (<span id="fltCount">0</span>장)</span>
@@ -329,7 +348,7 @@ function switchTab(t){
   document.getElementById('tabBtnDash').classList.toggle('active', t==='dash');
   document.getElementById('tabBtnPhoto').classList.toggle('active', t==='photo');
   document.getElementById('tabBtnRev').classList.toggle('active', t==='rev');
-  if(t==='rev'){ loadReviewItems(); pollLiveReview(); }
+  if(t==='rev'){ setReviewView(reviewView); pollLiveReview(); }
 }
 
 async function loadSources(){
@@ -568,48 +587,94 @@ async function handlePhotoFiles(files){
 
 /* ---------------- Review Tab ---------------- */
 let liveReviewRevision = -1, liveReviewBusy = false, reviewBatchBusy = false;
+let reviewView = 'live', liveRecords = [], selectedLiveId = null;
 const reviewPending = new Set();
 const reviewAutoAttempted = new Set();
 
+function setReviewView(view){
+  reviewView = view;
+  document.getElementById('liveReviewPanel').classList.toggle('hidden',view!=='live');
+  document.getElementById('datasetReviewPanel').classList.toggle('hidden',view!=='dataset');
+  if(view==='dataset') loadReviewItems();
+  else { renderLiveReview(); pollLiveReview(); }
+}
+
+const liveConditionName = c => ({NORMAL:'정상',DEFECT:'불량 의심',REVIEW:'검토 필요',ERROR:'오류'}[c] || c);
+const liveConditionColor = c => c==='NORMAL' ? '#34d399' : c==='DEFECT' ? '#f87171' : '#facc15';
+
+function selectLiveReview(id){
+  selectedLiveId=id;
+  renderLiveReview();
+}
+
+function renderLiveReview(){
+  const filter=document.getElementById('liveReviewFilter').value;
+  const rows=liveRecords.filter(r=>filter==='all'||r.condition===filter);
+  const list=document.getElementById('liveReviewList');
+  list.replaceChildren();
+  const counts={NORMAL:0,DEFECT:0,REVIEW:0,ERROR:0};
+  for(const rec of liveRecords) counts[rec.condition]=(counts[rec.condition]||0)+1;
+  document.getElementById('liveReviewCounts').textContent='전체 '+liveRecords.length+' · 정상 '+counts.NORMAL+' · 불량 '+counts.DEFECT+' · 검토 '+counts.REVIEW+' · 오류 '+counts.ERROR;
+  for(const rec of rows){
+    const tr=document.createElement('tr');
+    const td=document.createElement('td'), time=document.createElement('td'), status=document.createElement('td');
+    const button=document.createElement('button');
+    button.className='btn';
+    button.textContent='검사 '+String(rec.id).padStart(3,'0');
+    button.onclick=()=>selectLiveReview(rec.id);
+    td.append(button);
+    time.textContent=rec.timestamp.replace('T',' ');
+    status.textContent=liveConditionName(rec.condition);
+    status.style.cssText='font-weight:800;color:'+liveConditionColor(rec.condition);
+    tr.style.background=rec.id===selectedLiveId?'var(--panel2)':'';
+    tr.append(td,time,status);
+    list.append(tr);
+  }
+  if(!rows.some(r=>r.id===selectedLiveId)) selectedLiveId=rows[0]?.id??null;
+  const rec=rows.find(r=>r.id===selectedLiveId);
+  const detail=document.getElementById('liveReviewDetail');
+  detail.replaceChildren();
+  if(!rec){
+    detail.textContent='표시할 검사 이력이 없습니다. 카메라에서 택배를 비춰 주세요.';
+    return;
+  }
+  const heading=document.createElement('h3');
+  heading.style.color=liveConditionColor(rec.condition);
+  heading.textContent='검사 '+String(rec.id).padStart(3,'0')+' — '+liveConditionName(rec.condition)+' ('+rec.condition_class+')';
+  const img=document.createElement('img');
+  img.src='data:image/jpeg;base64,'+rec.image_b64;
+  img.alt='선택한 검사에서 실제 분석한 택배 사진';
+  img.style.cssText='width:100%;max-height:48vh;object-fit:contain;background:#050811;border-radius:8px';
+  const meta=document.createElement('p');
+  const score=v=>v==null?'—':(v*100).toFixed(1)+'%';
+  meta.textContent='촬영 '+rec.timestamp.replace('T',' ')+' · 정상 외관 '+score(rec.normal_prob)+' · 파손 외관 '+score(rec.defect_prob)+' · 운송장 방향 '+rec.orientation;
+  const reasons=document.createElement('p');
+  reasons.textContent='판정 근거: '+((rec.decision_reasons||[]).join(' / ')||'상세 근거 없음');
+  detail.append(heading,img,meta,reasons);
+}
+
+async function clearLiveReview(){
+  if(!confirm('현재 세션의 검사 이력을 지울까요? 기존 사진과 사람 확정 기록은 유지됩니다.')) return;
+  const r=await fetch('/api/review/live/clear',{method:'POST',headers:{'Content-Type':'application/json'},body:'{}'});
+  if(!r.ok){alert('검사 이력 삭제 실패');return;}
+  liveReviewRevision=-1; selectedLiveId=null; await pollLiveReview();
+}
+
 async function pollLiveReview(){
-  if(liveReviewBusy || document.getElementById('secRev').classList.contains('hidden')) return;
-  liveReviewBusy = true;
-  const state = document.getElementById('liveReviewStatus');
+  if(liveReviewBusy || reviewView!=='live' || document.getElementById('secRev').classList.contains('hidden')) return;
+  liveReviewBusy=true;
+  const state=document.getElementById('liveReviewStatus');
   try{
-    const r = await fetch('/api/review/live?after=' + liveReviewRevision, {cache:'no-store'});
-    if(!r.ok) throw Error('HTTP ' + r.status);
-    const d = await r.json();
-    if(d.records === null) return;
-    liveReviewRevision = d.revision;
-    const list = document.getElementById('liveReviewList');
-    list.replaceChildren();
-    state.textContent = d.records.length ? '자동 연동 · 최근 ' + d.records.length + '건' : '실시간 판정 대기 중';
-    for(const rec of d.records){
-      const card = document.createElement('div');
-      const color = rec.condition==='NORMAL' ? '#10b981' : rec.condition==='DEFECT' ? '#ef4444' : '#facc15';
-      card.style.cssText = 'flex:0 0 230px;background:var(--panel2);border:1px solid '+color+';border-radius:8px;padding:8px';
-      const title = document.createElement('div');
-      title.style.cssText = 'font-weight:800;color:'+color;
-      title.textContent = ({NORMAL:'정상',DEFECT:'불량 의심',REVIEW:'검토 필요',ERROR:'오류'}[rec.condition] || rec.condition) + ' · ' + rec.condition_class;
-      const img = document.createElement('img');
-      img.src = 'data:image/jpeg;base64,' + rec.image_b64;
-      img.alt = '실시간에서 분석된 택배 영역';
-      img.style.cssText = 'width:100%;height:122px;object-fit:contain;background:#050811;margin:6px 0;border-radius:4px';
-      const detail = document.createElement('div');
-      detail.style.cssText = 'font-size:12px;color:var(--muted)';
-      const n = rec.normal_prob==null ? '—' : (rec.normal_prob*100).toFixed(1)+'%';
-      const f = rec.defect_prob==null ? '—' : (rec.defect_prob*100).toFixed(1)+'%';
-      detail.textContent = rec.timestamp.replace('T',' ') + ' · 정상 ' + n + ' / 파손 ' + f + ' · 방향 ' + rec.orientation;
-      const reason = document.createElement('div');
-      reason.style.cssText = 'font-size:11px;margin-top:6px;white-space:normal';
-      reason.textContent = (rec.decision_reasons || []).join(' / ');
-      card.append(title,img,detail,reason);
-      list.append(card);
-    }
-  }catch(e){
-    state.textContent = '실시간 기록 연결 오류: ' + e.message;
-    liveReviewRevision = -1;
-  }finally{liveReviewBusy=false;}
+    const r=await fetch('/api/review/live?after='+liveReviewRevision,{cache:'no-store'});
+    if(!r.ok) throw Error('HTTP '+r.status);
+    const d=await r.json();
+    if(d.records===null) return;
+    liveReviewRevision=d.revision;
+    liveRecords=d.records;
+    state.textContent=liveRecords.length?'자동 연동 · 최근 '+liveRecords.length+'건':'실시간 판정 대기 중';
+    renderLiveReview();
+  }catch(e){state.textContent='실시간 기록 연결 오류: '+e.message;liveReviewRevision=-1;}
+  finally{liveReviewBusy=false;}
 }
 
 async function analyzeSelected(force=false){
@@ -1084,6 +1149,10 @@ def make_handler(controller: RealtimeStreamController, review_store: BoxReviewSt
                 return
 
             body = json.loads(raw_body.decode("utf-8")) if raw_body else {}
+            if u.path == "/api/review/live/clear":
+                controller.clear_live_review()
+                self._send_json({"ok": True})
+                return
             if u.path == "/api/review/analyze_one":
                 try:
                     item = review_store.analyze_review_item(str(body["uid"]), force=bool(body.get("force", False)))
