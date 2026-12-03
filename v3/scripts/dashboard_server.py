@@ -50,8 +50,16 @@ header{display:flex;align-items:center;justify-content:space-between;padding:12p
 .tab-btn{padding:8px 16px;border-radius:8px;border:1px solid var(--border);background:var(--panel);color:var(--txt);cursor:pointer;font-weight:600;font-size:14px}
 .tab-btn.active{background:var(--blue);border-color:var(--blue);color:#fff}
 main{max-width:1480px;margin:0 auto;padding:16px 20px}
-.grid-dash{display:grid;grid-template-columns:1.45fr 1fr;gap:16px}
-@media(max-width:1050px){.grid-dash{grid-template-columns:1fr}}
+.grid-dash{display:grid;grid-template-columns:minmax(0,1.45fr) minmax(0,1fr);gap:16px}
+.grid-dash>*{min-width:0}
+#secDash .grid-dash{grid-template-columns:minmax(0,1.6fr) minmax(0,1fr)}
+#secDash .video-wrap{min-height:0;aspect-ratio:16/9}
+#secDash .video-wrap img{width:100%;height:100%;object-fit:contain}
+#secDash .kpis{grid-template-columns:repeat(auto-fit,minmax(105px,1fr))}
+#secDash .card{min-width:0;overflow-x:auto}
+#secDash #jsonOut{max-width:100%;overflow:auto}
+#analysisStatus{font-size:15px!important;font-weight:700}
+@media(max-width:1050px){.grid-dash,#secDash .grid-dash{grid-template-columns:minmax(0,1fr)}}
 .card{background:var(--panel);border:1px solid var(--border);border-radius:12px;padding:16px}
 .card h2{margin:0 0 12px;font-size:15px;color:#cbd5e1;display:flex;align-items:center;justify-content:space-between}
 .controls{display:flex;flex-wrap:wrap;gap:8px;align-items:center;margin-bottom:12px}
@@ -148,6 +156,7 @@ pre{background:#070b14;border:1px solid var(--border);border-radius:8px;padding:
             • <b>macOS 카메라 권한</b>: <code>시스템 설정 &gt; 개인정보 보호 및 보안 &gt; 카메라</code>에서 실행 터미널/IDE 허용<br>
             • <b>Windows 카메라 권한</b>: <code>Windows 설정 &gt; 개인 정보 및 보안 &gt; 카메라</code>에서 <code>데스크톱 앱에서 카메라에 액세스하도록 허용</code> 켬<br>
             • <b>색상 규칙</b>: 현재 객체 인식 전용 가중치(50 Epoch)만 로드되어 있으므로 객체 박스는 <b style="color:#60a5fa">파란색</b>, 상태 배지는 <b style="color:#facc15">노란색(UNVERIFIED)</b>으로만 표시됩니다. (초록/빨강은 향후 5클래스 정상·불량 모델 독립 검증 전까지 비활성)<br>
+            • <b>거울 모드</b>: 화면만 좌우 반전되며 JSON과 로봇 연동 좌표는 원본 기준입니다.<br>
             • <b>로봇팔 안전 잠금</b>: 카메라 픽셀 좌표(<code>image_pixel</code>)와 로봇 좌표계(<code>robot_base_mm</code>)가 분리되어 있으며 캘리브레이션 전 <code>robot_ready: false</code>로 고정됩니다.
           </div>
         </details>
@@ -390,7 +399,7 @@ function renderStatus(d){
     ? '판정 완료 프레임 · 촬영 후 ' + ((age || 0) / 1000).toFixed(2) + '초'
     : (state === 'ERROR' ? 'AI 분석 오류 · ' + (mt.analysis_error || '모델 확인 필요') : (noParcel ? '택배 미검출 · 상자를 중앙에 가까이 비춰 주세요' : '현재 영상 · 최신 판정 대기 (' + d.stream_state + ')'));
 
-  document.getElementById('kpiConf').textContent = (mt.max_confidence ?? 0).toFixed(2);
+  document.getElementById('kpiConf').textContent = (mt.displaying_analyzed_frame ? (mt.max_confidence ?? 0) : 0).toFixed(2);
 
   const hcm = document.getElementById('hdrCondMode');
   if(d.condition_mode === 'ai_clip'){
@@ -402,6 +411,14 @@ function renderStatus(d){
   }
 
   const tb = document.getElementById('detTbody');
+  if(mt.displaying_analyzed_frame && d.objects && d.objects.length){
+    const conditions = [...new Set(d.objects.map(o => o.condition))];
+    const names = {NORMAL:'정상', DEFECT:'불량 의심', REVIEW:'검토 필요', UNVERIFIED:'미검증', ERROR:'오류'};
+    analysisStatus.textContent = conditions.map(c => names[c] || c).join(' / ') + ' · ' + analysisStatus.textContent;
+    analysisStatus.style.color = conditions.includes('DEFECT') ? '#fca5a5' : conditions.every(c => c==='NORMAL') ? '#6ee7b7' : '#facc15';
+  }else{
+    analysisStatus.style.color = 'var(--muted)';
+  }
   if(!mt.displaying_analyzed_frame || !d.objects || !d.objects.length){
     tb.innerHTML = '<tr><td colspan="6" style="color:var(--muted)">' + (noParcel ? '검출된 택배 없음' : '최신 판정 대기 중') + '</td></tr>';
   } else {
