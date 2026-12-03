@@ -50,8 +50,16 @@ header{display:flex;align-items:center;justify-content:space-between;padding:12p
 .tab-btn{padding:8px 16px;border-radius:8px;border:1px solid var(--border);background:var(--panel);color:var(--txt);cursor:pointer;font-weight:600;font-size:14px}
 .tab-btn.active{background:var(--blue);border-color:var(--blue);color:#fff}
 main{max-width:1480px;margin:0 auto;padding:16px 20px}
-.grid-dash{display:grid;grid-template-columns:1.45fr 1fr;gap:16px}
-@media(max-width:1050px){.grid-dash{grid-template-columns:1fr}}
+.grid-dash{display:grid;grid-template-columns:minmax(0,1.45fr) minmax(0,1fr);gap:16px}
+.grid-dash>*{min-width:0}
+#secDash .grid-dash{grid-template-columns:minmax(0,1.6fr) minmax(0,1fr)}
+#secDash .video-wrap{min-height:0;aspect-ratio:16/9}
+#secDash .video-wrap img{width:100%;height:100%;object-fit:contain}
+#secDash .kpis{grid-template-columns:repeat(auto-fit,minmax(105px,1fr))}
+#secDash .card{min-width:0;overflow-x:auto}
+#secDash #jsonOut{max-width:100%;overflow:auto}
+#analysisStatus{font-size:15px!important;font-weight:700}
+@media(max-width:1050px){.grid-dash,#secDash .grid-dash{grid-template-columns:minmax(0,1fr)}}
 .card{background:var(--panel);border:1px solid var(--border);border-radius:12px;padding:16px}
 .card h2{margin:0 0 12px;font-size:15px;color:#cbd5e1;display:flex;align-items:center;justify-content:space-between}
 .controls{display:flex;flex-wrap:wrap;gap:8px;align-items:center;margin-bottom:12px}
@@ -128,8 +136,9 @@ pre{background:#070b14;border:1px solid var(--border);border-radius:8px;padding:
             <option value="unverified_only">🔒 보수 모드 (UNVERIFIED 고정)</option>
           </select>
           <label style="font-size:12px;color:var(--muted)">Conf
-            <input id="inpConf" type="number" step="0.05" min="0.10" max="0.90" value="0.25" style="width:64px">
+            <input id="inpConf" type="number" step="0.05" min="0.10" max="0.90" value="0.15" style="width:64px">
           </label>
+          <label style="font-size:12px;color:var(--muted)"><input id="chkMirror" type="checkbox" checked onchange="sendCtrl('start')"> 좌우 반전 (거울 모드)</label>
           <button id="btnStart" class="btn start" onclick="sendCtrl('start')">▶ 시작</button>
           <button id="btnPause" class="btn pause" onclick="sendCtrl('pause')">⏸ 일시정지</button>
           <button id="btnStop" class="btn stop" onclick="sendCtrl('stop')">⏹ 종료</button>
@@ -138,15 +147,16 @@ pre{background:#070b14;border:1px solid var(--border);border-radius:8px;padding:
         <div id="camErrBox" class="alert err hidden"></div>
 
         <div class="video-wrap">
-          <img id="liveImg" src="/api/frame.jpg" alt="ParcelVision Live Stream">
+          <img id="liveImg" src="/api/frame.jpg" alt="실시간 택배 검사 및 정상·불량 표시">
         </div>
-
+        <div style="font-size:12px;color:var(--muted);margin:10px 0" id="analysisStatus">AI 분석 결과 대기 중</div>
         <details style="margin-top:10px;font-size:12px;color:var(--muted)">
           <summary style="cursor:pointer;color:#93c5fd;font-weight:600">OS별 카메라 권한 안내 (macOS / Windows) 및 색상 범례</summary>
           <div style="padding:8px 4px;line-height:1.55">
             • <b>macOS 카메라 권한</b>: <code>시스템 설정 &gt; 개인정보 보호 및 보안 &gt; 카메라</code>에서 실행 터미널/IDE 허용<br>
             • <b>Windows 카메라 권한</b>: <code>Windows 설정 &gt; 개인 정보 및 보안 &gt; 카메라</code>에서 <code>데스크톱 앱에서 카메라에 액세스하도록 허용</code> 켬<br>
             • <b>색상 규칙</b>: 현재 객체 인식 전용 가중치(50 Epoch)만 로드되어 있으므로 객체 박스는 <b style="color:#60a5fa">파란색</b>, 상태 배지는 <b style="color:#facc15">노란색(UNVERIFIED)</b>으로만 표시됩니다. (초록/빨강은 향후 5클래스 정상·불량 모델 독립 검증 전까지 비활성)<br>
+            • <b>거울 모드</b>: 화면만 좌우 반전되며 JSON과 로봇 연동 좌표는 원본 기준입니다.<br>
             • <b>로봇팔 안전 잠금</b>: 카메라 픽셀 좌표(<code>image_pixel</code>)와 로봇 좌표계(<code>robot_base_mm</code>)가 분리되어 있으며 캘리브레이션 전 <code>robot_ready: false</code>로 고정됩니다.
           </div>
         </details>
@@ -157,7 +167,8 @@ pre{background:#070b14;border:1px solid var(--border);border-radius:8px;padding:
           <h2>실시간 성능 및 연결 지표</h2>
           <div class="kpis">
             <div class="kpi"><div class="lbl">인식된 택배 수</div><div id="kpiCount" class="val" style="color:#60a5fa">0</div></div>
-            <div class="kpi"><div class="lbl">실시간 FPS</div><div id="kpiFps" class="val">0.0</div></div>
+            <div class="kpi"><div class="lbl">카메라 표시 FPS</div><div id="kpiFps" class="val">0.0</div></div>
+            <div class="kpi"><div class="lbl">AI 분석 FPS</div><div id="kpiAiFps" class="val">0.0</div></div>
             <div class="kpi"><div class="lbl">추론 시간 (ms)</div><div id="kpiMs" class="val">0.0</div></div>
             <div class="kpi"><div class="lbl">최고 Confidence</div><div id="kpiConf" class="val" style="color:var(--yellow)">0.00</div></div>
           </div>
@@ -236,8 +247,32 @@ pre{background:#070b14;border:1px solid var(--border);border-radius:8px;padding:
       </div>
       <div id="revSummaryPills" style="display:flex;gap:8px;flex-wrap:wrap;margin-top:10px"></div>
     </div>
+    <div class="card" style="margin-bottom:14px">
+      <h2>실시간 카메라 판정 연동 <span id="liveReviewStatus" class="pill">대기 중</span></h2>
+      <div style="font-size:12px;color:var(--muted);margin-bottom:10px">실시간에서 실제 분석한 상자 영역과 동일한 판정을 자동 표시합니다. 최근 최대 12건의 세션 기록이며 기존 141장과 별도입니다. 서버 종료 시 사라집니다.</div>
+      <div style="display:flex;gap:8px;align-items:center;margin-bottom:10px">
+        <button class="btn start" onclick="setReviewView('live')">실시간 검사 이력</button>
+        <button class="btn" onclick="setReviewView('dataset')">기존 사진 데이터 검토</button>
+      </div>
+      <div id="liveReviewPanel">
+        <div style="display:flex;gap:8px;flex-wrap:wrap;margin-bottom:12px;align-items:center">
+          <span id="liveReviewCounts"></span>
+          <select id="liveReviewFilter" onchange="renderLiveReview()">
+            <option value="all">전체 검사</option><option value="NORMAL">정상</option>
+            <option value="DEFECT">불량 의심</option><option value="REVIEW">검토 필요</option><option value="ERROR">오류</option>
+          </select>
+          <button class="btn" onclick="clearLiveReview()">현재 검사 이력 지우기</button>
+        </div>
+        <div class="grid-dash" style="grid-template-columns:minmax(0,1fr) minmax(0,1.5fr)">
+          <div style="max-height:58vh;overflow:auto">
+            <table><thead><tr><th>검사 ID</th><th>시간</th><th>판정</th></tr></thead><tbody id="liveReviewList"></tbody></table>
+          </div>
+          <div id="liveReviewDetail" style="min-width:0;color:var(--muted)">왼쪽 검사 기록을 선택하면 실제 판정 사진과 근거가 표시됩니다.</div>
+        </div>
+      </div>
+    </div>
 
-    <div class="rev-layout">
+    <div id="datasetReviewPanel" class="rev-layout hidden">
       <div class="card">
         <h2>
           <span>상자 목록 (<span id="fltCount">0</span>장)</span>
@@ -277,6 +312,7 @@ pre{background:#070b14;border:1px solid var(--border);border-radius:8px;padding:
       <div class="card">
         <h2>AI 정상·불량 판별 상세 &amp; 최종 확정</h2>
         <div id="candBanner" class="alert info"></div>
+        <button id="btnAnalyzeSelected" class="btn" style="width:100%;margin-bottom:10px" onclick="analyzeSelected(true)">현재 사진 AI 재판별</button>
         <div id="revProbBars" style="margin-bottom:10px"></div>
         <button id="btnAcceptAi" class="btn start" style="width:100%;margin-bottom:10px" onclick="acceptAiDecision()">🤖 AI 판정 클래스로 즉시 확정 후 다음 ▶</button>
         <div style="font-size:12px;color:var(--muted);margin-bottom:6px">또는 직접 클래스 선택:</div>
@@ -302,6 +338,7 @@ pre{background:#070b14;border:1px solid var(--border);border-radius:8px;padding:
 
 <script>
 let lastPayload = null;
+let pollingStatus = false;
 let allRevItems = [], filteredRev = [], revIdx = 0, revSummary = null;
 
 function switchTab(t){
@@ -311,7 +348,7 @@ function switchTab(t){
   document.getElementById('tabBtnDash').classList.toggle('active', t==='dash');
   document.getElementById('tabBtnPhoto').classList.toggle('active', t==='photo');
   document.getElementById('tabBtnRev').classList.toggle('active', t==='rev');
-  if(t==='rev' && !allRevItems.length) loadReviewItems();
+  if(t==='rev'){ setReviewView(reviewView); pollLiveReview(); }
 }
 
 async function loadSources(){
@@ -335,19 +372,16 @@ function attachStream(){
 async function sendCtrl(action){
   const source = document.getElementById('selSource').value;
   const condition_mode = document.getElementById('selCondMode').value;
-  const conf = parseFloat(document.getElementById('inpConf').value || '0.25');
+  const conf = parseFloat(document.getElementById('inpConf').value || '0.15');
+  const mirror_camera = document.getElementById('chkMirror').checked;
   const res = await fetch('/api/control', {
     method:'POST',
     headers:{'Content-Type':'application/json'},
-    body:JSON.stringify({action, source, conf, condition_mode})
+    body:JSON.stringify({action, source, conf, condition_mode, mirror_camera})
   });
   const data = await res.json();
   renderStatus(data);
-  if(action === 'start'){
-    attachStream();
-  } else {
-    document.getElementById('liveImg').src = '/api/frame.jpg?t=' + Date.now();
-  }
+  // Keep one MJPEG connection across start, pause and stop.
 }
 
 function renderStatus(d){
@@ -378,10 +412,19 @@ function renderStatus(d){
     errBox.classList.add('hidden');
   }
 
-  document.getElementById('kpiCount').textContent = mt.parcel_count ?? 0;
+  document.getElementById('kpiCount').textContent = mt.displaying_analyzed_frame ? (mt.parcel_count ?? 0) : 0;
   document.getElementById('kpiFps').textContent = (mt.fps ?? 0).toFixed(1);
   document.getElementById('kpiMs').textContent = (mt.inference_ms ?? 0).toFixed(1);
-  document.getElementById('kpiConf').textContent = (mt.max_confidence ?? 0).toFixed(2);
+  document.getElementById('kpiAiFps').textContent = (mt.analysis_fps ?? 0).toFixed(1);
+  const age = d.analysis_age_ms;
+  const state = d.analysis_state || 'IDLE';
+  const analysisStatus = document.getElementById('analysisStatus');
+  const noParcel = state === 'RESULT' && (mt.parcel_count || 0) === 0;
+  analysisStatus.textContent = mt.displaying_analyzed_frame
+    ? '판정 완료 프레임 · 촬영 후 ' + ((age || 0) / 1000).toFixed(2) + '초'
+    : (state === 'ERROR' ? 'AI 분석 오류 · ' + (mt.analysis_error || '모델 확인 필요') : (noParcel ? '택배 미검출 · 상자를 중앙에 가까이 비춰 주세요' : '현재 영상 · 최신 판정 대기 (' + d.stream_state + ')'));
+
+  document.getElementById('kpiConf').textContent = (mt.displaying_analyzed_frame ? (mt.max_confidence ?? 0) : 0).toFixed(2);
 
   const hcm = document.getElementById('hdrCondMode');
   if(d.condition_mode === 'ai_clip'){
@@ -393,8 +436,16 @@ function renderStatus(d){
   }
 
   const tb = document.getElementById('detTbody');
-  if(!d.objects || !d.objects.length){
-    tb.innerHTML = '<tr><td colspan="6" style="color:var(--muted)">검출된 택배 없음</td></tr>';
+  if(mt.displaying_analyzed_frame && d.objects && d.objects.length){
+    const conditions = [...new Set(d.objects.map(o => o.condition))];
+    const names = {NORMAL:'정상', DEFECT:'불량 의심', REVIEW:'검토 필요', UNVERIFIED:'미검증', ERROR:'오류'};
+    analysisStatus.textContent = conditions.map(c => names[c] || c).join(' / ') + ' · ' + analysisStatus.textContent;
+    analysisStatus.style.color = conditions.includes('DEFECT') ? '#fca5a5' : conditions.every(c => c==='NORMAL') ? '#6ee7b7' : '#facc15';
+  }else{
+    analysisStatus.style.color = 'var(--muted)';
+  }
+  if(!mt.displaying_analyzed_frame || !d.objects || !d.objects.length){
+    tb.innerHTML = '<tr><td colspan="6" style="color:var(--muted)">' + (noParcel ? '검출된 택배 없음' : '최신 판정 대기 중') + '</td></tr>';
   } else {
     tb.innerHTML = d.objects.map(o => {
       const bcls = o.condition==='NORMAL' ? 'b-done' : (o.condition==='DEFECT' ? 'b-def' : 'b-rev');
@@ -402,11 +453,11 @@ function renderStatus(d){
       return `
       <tr>
         <td><b>#${o.object_id}</b></td>
-        <td><b>${o.class}</b></td>
+        <td><b>${o.condition_class || o.class}</b></td>
         <td>${o.confidence.toFixed(3)}</td>
         <td><b>(${o.center_x.toFixed(1)}, ${o.center_y.toFixed(1)}) px</b></td>
         <td style="color:var(--muted)">uncalibrated (robot_ready: false)</td>
-        <td><span class="badge-sm ${bcls}">${o.condition}</span>${probTxt}</td>
+        <td><span class="badge-sm ${bcls}">${o.condition}</span>${probTxt}<small> ${(o.defect_reasons || []).join(' / ')}</small></td>
       </tr>`;
     }).join('');
   }
@@ -414,14 +465,13 @@ function renderStatus(d){
 }
 
 async function pollStatus(){
+  if(pollingStatus) return;
+  pollingStatus = true;
   try{
-    const r = await fetch('/api/status');
+    const r = await fetch('/api/status', {cache:'no-store'});
     const d = await r.json();
     renderStatus(d);
-    if(d.stream_state !== 'RUNNING'){
-      document.getElementById('liveImg').src = '/api/frame.jpg?t=' + Date.now();
-    }
-  }catch(e){}
+  }catch(e){}finally{pollingStatus = false;}
 }
 
 function copyJson(){
@@ -536,6 +586,133 @@ async function handlePhotoFiles(files){
 }
 
 /* ---------------- Review Tab ---------------- */
+let liveReviewRevision = -1, liveReviewBusy = false, reviewBatchBusy = false;
+let reviewView = 'live', liveRecords = [], selectedLiveId = null;
+const reviewPending = new Set();
+const reviewAutoAttempted = new Set();
+
+function setReviewView(view){
+  reviewView = view;
+  document.getElementById('liveReviewPanel').classList.toggle('hidden',view!=='live');
+  document.getElementById('datasetReviewPanel').classList.toggle('hidden',view!=='dataset');
+  if(view==='dataset') loadReviewItems();
+  else { renderLiveReview(); pollLiveReview(); }
+}
+
+const liveConditionName = c => ({NORMAL:'정상',DEFECT:'불량 의심',REVIEW:'검토 필요',ERROR:'오류'}[c] || c);
+const liveConditionColor = c => c==='NORMAL' ? '#34d399' : c==='DEFECT' ? '#f87171' : '#facc15';
+
+function selectLiveReview(id){
+  selectedLiveId=id;
+  renderLiveReview();
+}
+
+function renderLiveReview(){
+  const filter=document.getElementById('liveReviewFilter').value;
+  const rows=liveRecords.filter(r=>filter==='all'||r.condition===filter);
+  const list=document.getElementById('liveReviewList');
+  list.replaceChildren();
+  const counts={NORMAL:0,DEFECT:0,REVIEW:0,ERROR:0};
+  for(const rec of liveRecords) counts[rec.condition]=(counts[rec.condition]||0)+1;
+  document.getElementById('liveReviewCounts').textContent='전체 '+liveRecords.length+' · 정상 '+counts.NORMAL+' · 불량 '+counts.DEFECT+' · 검토 '+counts.REVIEW+' · 오류 '+counts.ERROR;
+  for(const rec of rows){
+    const tr=document.createElement('tr');
+    const td=document.createElement('td'), time=document.createElement('td'), status=document.createElement('td');
+    const button=document.createElement('button');
+    button.className='btn';
+    button.textContent='검사 '+String(rec.id).padStart(3,'0');
+    button.onclick=()=>selectLiveReview(rec.id);
+    td.append(button);
+    time.textContent=rec.timestamp.replace('T',' ');
+    status.textContent=liveConditionName(rec.condition);
+    status.style.cssText='font-weight:800;color:'+liveConditionColor(rec.condition);
+    tr.style.background=rec.id===selectedLiveId?'var(--panel2)':'';
+    tr.append(td,time,status);
+    list.append(tr);
+  }
+  if(!rows.some(r=>r.id===selectedLiveId)) selectedLiveId=rows[0]?.id??null;
+  const rec=rows.find(r=>r.id===selectedLiveId);
+  const detail=document.getElementById('liveReviewDetail');
+  detail.replaceChildren();
+  if(!rec){
+    detail.textContent='표시할 검사 이력이 없습니다. 카메라에서 택배를 비춰 주세요.';
+    return;
+  }
+  const heading=document.createElement('h3');
+  heading.style.color=liveConditionColor(rec.condition);
+  heading.textContent='검사 '+String(rec.id).padStart(3,'0')+' — '+liveConditionName(rec.condition)+' ('+rec.condition_class+')';
+  const img=document.createElement('img');
+  img.src='data:image/jpeg;base64,'+rec.image_b64;
+  img.alt='선택한 검사에서 실제 분석한 택배 사진';
+  img.style.cssText='width:100%;max-height:48vh;object-fit:contain;background:#050811;border-radius:8px';
+  const meta=document.createElement('p');
+  const score=v=>v==null?'—':(v*100).toFixed(1)+'%';
+  meta.textContent='촬영 '+rec.timestamp.replace('T',' ')+' · 정상 외관 '+score(rec.normal_prob)+' · 파손 외관 '+score(rec.defect_prob)+' · 운송장 방향 '+rec.orientation;
+  const reasons=document.createElement('p');
+  reasons.textContent='판정 근거: '+((rec.decision_reasons||[]).join(' / ')||'상세 근거 없음');
+  detail.append(heading,img,meta,reasons);
+}
+
+async function clearLiveReview(){
+  if(!confirm('현재 세션의 검사 이력을 지울까요? 기존 사진과 사람 확정 기록은 유지됩니다.')) return;
+  const r=await fetch('/api/review/live/clear',{method:'POST',headers:{'Content-Type':'application/json'},body:'{}'});
+  if(!r.ok){alert('검사 이력 삭제 실패');return;}
+  liveReviewRevision=-1; selectedLiveId=null; await pollLiveReview();
+}
+
+async function pollLiveReview(){
+  if(liveReviewBusy || reviewView!=='live' || document.getElementById('secRev').classList.contains('hidden')) return;
+  liveReviewBusy=true;
+  const state=document.getElementById('liveReviewStatus');
+  try{
+    const r=await fetch('/api/review/live?after='+liveReviewRevision,{cache:'no-store'});
+    if(!r.ok) throw Error('HTTP '+r.status);
+    const d=await r.json();
+    if(d.records===null) return;
+    liveReviewRevision=d.revision;
+    liveRecords=d.records;
+    state.textContent=liveRecords.length?'자동 연동 · 최근 '+liveRecords.length+'건':'실시간 판정 대기 중';
+    renderLiveReview();
+  }catch(e){state.textContent='실시간 기록 연결 오류: '+e.message;liveReviewRevision=-1;}
+  finally{liveReviewBusy=false;}
+}
+
+async function analyzeSelected(force=false){
+  const it = filteredRev[revIdx];
+  if(!it || reviewBatchBusy || reviewPending.has(it.uid)) return;
+  if(!force && (it.ai_condition !== 'UNANALYZED' || reviewAutoAttempted.has(it.uid))) return;
+  const uid = it.uid;
+  reviewAutoAttempted.add(uid);
+  reviewPending.add(uid);
+  const button = document.getElementById('btnAnalyzeSelected');
+  button.disabled = true;
+  button.textContent = 'AI 분석 중...';
+  try{
+    const r = await fetch('/api/review/analyze_one', {method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({uid,force})});
+    const d = await r.json();
+    if(!r.ok || !d.item) throw Error(d.error || 'HTTP '+r.status);
+    const masterIdx = allRevItems.findIndex(x=>x.uid===uid);
+    if(masterIdx>=0) allRevItems[masterIdx] = d.item;
+    const idx = filteredRev.findIndex(x=>x.uid===uid);
+    if(idx>=0) filteredRev[idx] = d.item;
+    revSummary = d.summary;
+    renderRevSummary();
+    renderRevList();
+    if(filteredRev[revIdx]?.uid===uid){
+      const note = document.getElementById('inpNotes').value;
+      renderCurrentRev();
+      document.getElementById('inpNotes').value = note;
+    }
+  }catch(e){
+    if(filteredRev[revIdx]?.uid===uid) document.getElementById('candBanner').textContent = 'AI 분석 실패: '+e.message;
+  }finally{
+    reviewPending.delete(uid);
+    button.disabled = reviewPending.has(filteredRev[revIdx]?.uid);
+    button.textContent = button.disabled ? 'AI 분석 중...' : '현재 사진 AI 재판별';
+  }
+}
+
+setInterval(pollLiveReview, 800);
 async function loadReviewItems(){
   const r = await fetch('/api/review/items');
   const d = await r.json();
@@ -554,6 +731,7 @@ function renderRevSummary(){
     <span class="pill ok">✅ AI 정상 판정: ${ac.NORMAL || 0}장</span>
     <span class="pill err">🚨 AI 불량 의심: ${ac.DEFECT || 0}장</span>
     <span class="pill warn">⚠️ AI 경계(REVIEW): ${ac.REVIEW || 0}장</span>
+    <span class="pill">미분석: ${ac.UNANALYZED || 0}장 · 오류: ${ac.ERROR || 0}장</span>
     <span class="pill">사람 확정 완료: ${s.human_confirmed_count} / ${s.total_new_box_images}</span>
     <span class="pill">확정 합계 — bag_normal:${c5.bag_normal} | bag_tear:${c5.bag_tear} | box_normal:${c5.box_normal} | box_dent:${c5.box_dent} | box_tear:${c5.box_tear}</span>
   `;
@@ -563,14 +741,35 @@ async function runAiAllBoxes(){
   const btn = document.getElementById('btnRunAiAll');
   btn.textContent = '⏳ AI 일괄 판별 실행 중...';
   btn.disabled = true;
+  if(reviewBatchBusy) return;
+  reviewBatchBusy = true;
   try{
-    const r = await fetch('/api/review/run_ai_all', {method:'POST', headers:{'Content-Type':'application/json'}, body:'{"force":true}'});
-    const d = await r.json();
-    allRevItems = d.items;
-    revSummary = d.summary;
-    renderRevSummary();
+    // Request each item separately so results and counts appear incrementally.
+    const targets = allRevItems.map(it=>it.uid);
+    let done=0;
+    for(const uid of targets){
+      const r = await fetch('/api/review/analyze_one', {method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({uid,force:true})});
+      const d = await r.json();
+      if(!r.ok || !d.item) throw Error(d.error || 'HTTP '+r.status);
+      const masterIdx = allRevItems.findIndex(x=>x.uid===uid);
+      if(masterIdx>=0) allRevItems[masterIdx]=d.item;
+      const idx = filteredRev.findIndex(x=>x.uid===uid);
+      if(idx>=0) filteredRev[idx]=d.item;
+      revSummary=d.summary;
+      renderRevSummary();
+      renderRevList();
+      if(filteredRev[revIdx]?.uid===uid){
+        const note=document.getElementById('inpNotes').value;
+        renderCurrentRev();
+        document.getElementById('inpNotes').value=note;
+      }
+      btn.textContent='⏳ AI 판별 '+(++done)+'/'+targets.length;
+    }
     applyRevFilter();
+  }catch(e){
+    alert('일괄 분석 중단: '+e.message+' · 완료된 판정은 저장되었습니다.');
   }finally{
+    reviewBatchBusy=false;
     btn.textContent = '⚡ 전체 상자 AI 재판별';
     btn.disabled = false;
   }
@@ -623,6 +822,8 @@ function renderRevList(){
     if(it.confirmed_class){
       const isDef = ['bag_tear','box_dent','box_tear','box_orientation'].includes(it.confirmed_class);
       b = `<span class="badge-sm ${isDef?'b-def':'b-done'}">확정: ${it.confirmed_class}</span>`;
+    } else if(it.ai_condition === 'UNANALYZED'){
+      b = '<span class="badge-sm">미분석</span>';
     } else if(it.ai_condition === 'DEFECT'){
       b = `<span class="badge-sm b-def">🚨 불량의심: ${it.ai_class}${it.ai_class==='box_orientation' ? '' : ` (${((it.ai_defect_prob||0)*100).toFixed(0)}%)`}</span>`;
     } else if(it.ai_condition === 'NORMAL'){
@@ -669,7 +870,13 @@ function renderCurrentRev(){
   const it = filteredRev[revIdx];
   document.getElementById('revTitle').textContent = `[${revIdx+1}/${filteredRev.length}] ${it.uid} — ${it.original_name} (${it.parcel_id})`;
   const cb = document.getElementById('candBanner');
-  if(it.ai_condition === 'DEFECT'){
+  if(it.ai_condition === 'UNANALYZED'){
+    cb.className = 'alert info';
+    cb.style.borderColor = '#64748b';
+    cb.style.background = '';
+    cb.style.color = '';
+    cb.textContent = 'AI 미분석 — 선택한 사진을 자동 분석합니다.';
+  } else if(it.ai_condition === 'DEFECT'){
     cb.className = 'alert err';
     cb.style.borderColor = '#ef4444';
     cb.style.background = 'rgba(239,68,68,.16)';
@@ -703,7 +910,7 @@ function renderCurrentRev(){
     return `<div class="prob-row">
       <span style="width:175px">${labelsKo[k]}</span>
       <div class="prob-bar-bg"><div class="prob-bar-fg" style="width:${pct}%;background:${col}"></div></div>
-      <b style="width:44px;text-align:right">${pct}%</b>
+      <b style="width:44px;text-align:right">${it.ai_condition === 'UNANALYZED' ? '—' : pct + '%'} </b>
     </div>`;
   }).join('');
 
@@ -720,9 +927,16 @@ function renderCurrentRev(){
   document.getElementById('revMetaBox').innerHTML = `
     • 사람 확정 상태: <b>${it.review_status}</b> (확정값: <code>${it.confirmed_class || '미확정'}</code>)<br>
     • AI 외관 점수: 정상 <b>${it.ai_normal_prob!==null?((it.ai_normal_prob*100).toFixed(1)+'%'):'-'}</b> / 파손 <b>${it.ai_defect_prob!==null?((it.ai_defect_prob*100).toFixed(1)+'%'):'-'}</b> | 방향: <b>${it.ai_orientation || 'unknown'}</b><br>
-    • 마스킹 중첩률: ${(it.mask_overlap_ratio*100).toFixed(1)}% | 선명도(Blur): ${it.blur_score.toFixed(1)}
+    • 마스킹 중첩률: ${(it.mask_overlap_ratio*100).toFixed(1)}% | 선명도(Blur): ${it.blur_score.toFixed(1)}<br>
+    • AI 판정 근거: <span id="reviewReasons"></span>
   `;
+  document.getElementById('reviewReasons').textContent=(it.decision_reasons || []).join(' / ');
   renderRevImage();
+  const analyzeBtn=document.getElementById('btnAnalyzeSelected');
+  analyzeBtn.disabled=reviewPending.has(it.uid);
+  analyzeBtn.textContent=analyzeBtn.disabled ? 'AI 분석 중...' : '현재 사진 AI 재판별';
+  document.getElementById('btnAcceptAi').disabled = !['NORMAL','DEFECT'].includes(it.ai_condition);
+  analyzeSelected(false);
 }
 
 async function acceptAiDecision(){
@@ -770,7 +984,7 @@ window.addEventListener('keydown', e => {
   await loadSources();
   await pollStatus();
   attachStream();
-  setInterval(pollStatus, 750);
+  setInterval(pollStatus, 350);
 })();
 </script>
 </body>
@@ -828,14 +1042,23 @@ def make_handler(controller: RealtimeStreamController, review_store: BoxReviewSt
                 self._send_json({"sources": build_sources_list()})
             elif u.path == "/api/frame.jpg":
                 self._send_bytes(controller.latest_jpeg, "image/jpeg")
+            elif u.path == "/api/analysis.jpg":
+                self._send_bytes(controller.analysis_jpeg, "image/jpeg")
             elif u.path == "/api/stream.mjpg":
                 self.send_response(200)
                 self.send_header("Content-Type", "multipart/x-mixed-replace; boundary=frame")
                 self.send_header("Cache-Control", "no-store")
                 self.end_headers()
                 try:
+                    previous = None
+                    last_sent = 0.0
                     while True:
                         jpg = controller.latest_jpeg
+                        if jpg is previous and time.monotonic() - last_sent < 1.0:
+                            time.sleep(0.02)
+                            continue
+                        previous = jpg
+                        last_sent = time.monotonic()
                         hdr = (
                             b"--frame\r\nContent-Type: image/jpeg\r\nContent-Length: "
                             + str(len(jpg)).encode("ascii")
@@ -843,9 +1066,16 @@ def make_handler(controller: RealtimeStreamController, review_store: BoxReviewSt
                         )
                         self.wfile.write(hdr + jpg + b"\r\n")
                         self.wfile.flush()
-                        time.sleep(0.08)
-                except (BrokenPipeError, ConnectionResetError):
+                        time.sleep(0.025)
+                except (BrokenPipeError, ConnectionResetError, TimeoutError):
                     return
+            elif u.path == "/api/review/live":
+                q = parse_qs(u.query)
+                try:
+                    after = int(q.get("after", ["-1"])[0])
+                except ValueError:
+                    after = -1
+                self._send_json(controller.get_live_review(after))
             elif u.path == "/api/review/items":
                 self._send_json({"summary": review_store.summary(), "items": review_store.items})
             elif u.path.startswith("/api/review/image/"):
@@ -877,6 +1107,13 @@ def make_handler(controller: RealtimeStreamController, review_store: BoxReviewSt
                     )
                     b_col = GREEN if eff_cond == "NORMAL" else (RED if eff_cond == "DEFECT" else YELLOW)
                     cv2.rectangle(img, (x1, y1), (x2, y2), b_col, 5)
+                    for reg in it.get("analyzed_regions") or []:
+                        if reg.get("status") in ("NORMAL_REGION", "UNCERTAIN"):
+                            ax, ay, bx, by = (int(round(v)) for v in reg["bbox"])
+                            cv2.rectangle(img, (ax, ay), (bx, by), GREEN if reg["status"] == "NORMAL_REGION" else YELLOW, 1)
+                    for reg in it.get("damage_regions") or []:
+                        ax, ay, bx, by = (int(round(v)) for v in reg["bbox"])
+                        cv2.rectangle(img, (ax, ay), (bx, by), RED, 3)
                     n_p = int(round((it.get("ai_normal_prob") or 0.0) * 100))
                     d_p = int(round((it.get("ai_defect_prob") or 0.0) * 100))
                     tag = f"{uid} | AI:{eff_cond}({eff_cls} N:{n_p}%/D:{d_p}%) | Confirmed:{it['confirmed_class'] or 'PENDING'}"
@@ -912,6 +1149,17 @@ def make_handler(controller: RealtimeStreamController, review_store: BoxReviewSt
                 return
 
             body = json.loads(raw_body.decode("utf-8")) if raw_body else {}
+            if u.path == "/api/review/live/clear":
+                controller.clear_live_review()
+                self._send_json({"ok": True})
+                return
+            if u.path == "/api/review/analyze_one":
+                try:
+                    item = review_store.analyze_review_item(str(body["uid"]), force=bool(body.get("force", False)))
+                    self._send_json({"item": item, "summary": review_store.summary()})
+                except Exception as e:
+                    self._send_json({"error": str(e)}, 400)
+                return
             if u.path == "/api/review/run_ai_all":
                 try:
                     sm = review_store.run_ai_judgment_all(force=bool(body.get("force", False)))
@@ -926,6 +1174,7 @@ def make_handler(controller: RealtimeStreamController, review_store: BoxReviewSt
                         source_spec=body.get("source"),
                         conf=body.get("conf"),
                         condition_mode=body.get("condition_mode"),
+                        mirror_camera=body.get("mirror_camera"),
                     )
                 elif act == "pause":
                     payload = controller.pause()
@@ -966,9 +1215,7 @@ def main():
     engine._ensure_condition_analyzer()
     controller = RealtimeStreamController(engine)
     review_store = BoxReviewStore(engine=engine)
-    # 상자 목록이 존재하고 아직 AI 판별 캐시가 비어 있으면 서버 시작 시 자동으로 일괄 AI 판별 수행
-    if review_store.items and any(it.get("ai_condition") == "UNANALYZED" for it in review_store.items):
-        review_store.run_ai_judgment_all(force=False)
+    # Batch inspection is explicit in the review tab; never block camera startup on 141 photos.
 
     if args.autostart and args.autostart.lower() != "none":
         controller.start(source_spec=args.autostart)

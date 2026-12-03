@@ -40,6 +40,7 @@ stage2_global:
   bag_global_strong_defect_min: 0.55
 
 box_orientation:
+  enabled: true  # Only enable for fixed top-label inspection stations.
   # Overhead camera, label must be on the top face. Tune with more real samples.
   min_roi_side_px: 105
   label_min_blue: 185

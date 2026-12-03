@@ -439,6 +439,7 @@ def evaluate_parcels_three_stage(
     analyzer: Any,
     known_mask_rects_per_obj: list[list[list[float]]] | None = None,
     is_fallback_bbox: bool = False,
+    fast_live: bool = False,
 ) -> list[dict[str, Any]]:
     """탐지된 모든 택배에 대해 Stage-2(전역) + Stage-3(국소) 배치 추론 및 판정 정책을 일괄 수행."""
     if not raw_detections:
@@ -447,7 +448,10 @@ def evaluate_parcels_three_stage(
     policy = analyzer.policy
     q_cfg = policy["image_quality_and_visibility"]
     g_cfg = policy["stage2_global"]
-    l_cfg = policy["stage3_local"]
+    l_cfg = dict(policy["stage3_local"])
+    if fast_live:
+        # Keep all nine canonical corners/edges/surface patches; omit redundant sliding windows.
+        l_cfg["enable_sliding_windows"] = False
 
     fh, fw = frame_bgr.shape[:2]
 
@@ -554,6 +558,7 @@ def evaluate_parcels_three_stage(
     # 전역 임베딩 일괄 점수화
     g_indices = [p["g_crop_idx"] for p in obj_plans]
     g_scores = analyzer.score_global_from_emb(all_emb[g_indices])
+    presence_scores = analyzer.score_presence_from_emb(all_emb[g_indices]) if fast_live else [None] * len(g_indices)
 
     # Stage-2 damage classes do not encode which face the shipping label is on.
     box_indices = [i for i, sc in enumerate(g_scores) if sc["parcel_kind"] == "box"]
@@ -571,6 +576,9 @@ def evaluate_parcels_three_stage(
     enriched_objects: list[dict[str, Any]] = []
     for obj_i, (p, g_sc) in enumerate(zip(obj_plans, g_scores)):
         det = p["det"]
+        presence = presence_scores[obj_i]
+        if fast_live and (presence is None or not np.isfinite(presence) or presence < 0.80):
+            continue
         kind = g_sc["parcel_kind"]  # 'box' or 'bag'
         p5 = g_sc["class_probs"]
         g_norm = g_sc["global_normal_score"]
@@ -799,14 +807,21 @@ def evaluate_parcels_three_stage(
                 for qf in quality_flags:
                     reasons.append(f"품질/가시성 제한으로 정상 확정 보류: {qf}")
 
+            appearance_condition, appearance_class = condition, cond_cls
             pose_state, pose, pose_metrics = pose_results[obj_i]
+            if pose == "top_label_not_visible" and quality_flags:
+                pose_state, pose = "REVIEW", "unknown"
+                pose_metrics = {"reason": "insufficient_visibility"}
+            if not policy["box_orientation"].get("enabled", True):
+                pose_state, pose, pose_metrics = "NOT_APPLICABLE", "not_applicable", {}
             if pose_state == "ERROR":
                 condition, cond_cls = "ERROR", "ORIENTATION_INFERENCE_ERROR"
                 reasons.append("상자 방향 분석 실패: 정상 판정 차단")
             elif pose_state == "DEFECT":
-                condition, cond_cls = "DEFECT", "box_orientation"
+                if condition != "DEFECT":
+                    condition, cond_cls = "DEFECT", "box_orientation"
                 reasons.append("상자 운송장 위치 불량: " + ("옆면 운송장" if pose == "side_label" else "윗면 운송장 미확인"))
-            elif pose_state != "UPRIGHT" and condition == "NORMAL":
+            elif pose_state not in ("UPRIGHT", "NOT_APPLICABLE") and condition == "NORMAL":
                 condition, cond_cls = "REVIEW", "box_orientation"
                 reasons.append("상자 방향 확인 불가: 라벨이 보이더라도 정상 판정 보류")
         else:
@@ -842,6 +857,14 @@ def evaluate_parcels_three_stage(
                     reasons.append(f"전역 비닐 정상 점수 경계({g_norm:.2f})")
                 for qf in quality_flags:
                     reasons.append(f"품질/가시성 제한: {qf}")
+
+        if kind != "box":
+            appearance_condition, appearance_class = condition, cond_cls
+        defect_reasons = []
+        if appearance_condition == "DEFECT":
+            defect_reasons.append(appearance_class)
+        if kind == "box" and pose_state == "DEFECT":
+            defect_reasons.append("box_orientation")
 
         # 대시보드/시각화용 경량화된 영역 요약 리스트
         region_summaries = []
@@ -881,11 +904,16 @@ def evaluate_parcels_three_stage(
             "condition": condition,
             "condition_class": cond_cls,
             "predicted_class": cond_cls,
+            "appearance_condition": appearance_condition,
+            "appearance_class": appearance_class,
+            "defect_reasons": defect_reasons,
             "orientation": pose if kind == "box" else "not_applicable",
             "orientation_state": pose_state if kind == "box" else "not_applicable",
             "orientation_metrics": pose_metrics if kind == "box" else {},
             "parcel_kind": kind,
             "condition_verified": False,
+            "inspection_profile": "live_9_regions" if fast_live else "full_regions",
+            "parcel_presence_score": float(presence) if presence is not None else None,
             "global_normal_score": round(g_norm, 4),
             "global_defect_score": round(g_def, 4),
             "local_defect_score": round(max_local_defect, 4),
