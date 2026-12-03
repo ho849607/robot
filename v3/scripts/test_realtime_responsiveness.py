@@ -84,6 +84,28 @@ class RealtimeTests(unittest.TestCase):
         current[25:45, 35:55] = 150
         self.assertFalse(self.ctrl._scene_matches(current, previous, [(30, 20, 80, 70)]))
 
+    def test_live_review_keeps_exact_verdict_and_deduplicates(self):
+        frame = np.full((120, 160, 3), 150, dtype=np.uint8)
+        obj = {"object_id": 0, "bbox": [10, 10, 100, 100], "condition": "DEFECT",
+               "condition_class": "box_dent", "defect_prob": 0.83,
+               "decision_reasons": ["dent"], "defect_reasons": ["box_dent"]}
+        for _ in range(2):
+            records = self.ctrl._collect_live_review(frame, [obj])
+            with self.ctrl._lock:
+                self.ctrl._publish_live_review_locked(records)
+        live = self.ctrl.get_live_review()
+        self.assertEqual(len(live["records"]), 1)
+        self.assertEqual(live["records"][0]["condition"], "DEFECT")
+        self.assertEqual(live["records"][0]["defect_prob"], 0.83)
+        self.assertEqual(live["records"][0]["decision_reasons"], ["dent"])
+        self.assertTrue(live["records"][0]["image_b64"])
+        self.assertIsNone(self.ctrl.get_live_review(live["revision"])["records"])
+        changed = {**obj, "condition": "REVIEW", "condition_class": "box_normal", "defect_reasons": []}
+        with self.ctrl._lock:
+            self.ctrl._publish_live_review_locked(self.ctrl._collect_live_review(frame, [changed]))
+        self.assertEqual(len(self.ctrl.get_live_review()["records"]), 2)
+        self.assertEqual(self.ctrl.get_live_review()["records"][0]["condition"], "REVIEW")
+
     def test_pause_discards_inflight_result(self):
         self.ctrl.start()
         self.assertTrue(self.engine.entered.wait(3))
