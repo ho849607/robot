@@ -423,7 +423,7 @@ function renderStatus(d){
         <td>${o.confidence.toFixed(3)}</td>
         <td><b>(${o.center_x.toFixed(1)}, ${o.center_y.toFixed(1)}) px</b></td>
         <td style="color:var(--muted)">uncalibrated (robot_ready: false)</td>
-        <td><span class="badge-sm ${bcls}">${o.condition}</span>${probTxt}</td>
+        <td><span class="badge-sm ${bcls}">${o.condition}</span>${probTxt}<small> ${(o.defect_reasons || []).join(' / ')}</small></td>
       </tr>`;
     }).join('');
   }
@@ -853,12 +853,14 @@ def make_handler(controller: RealtimeStreamController, review_store: BoxReviewSt
                 self.end_headers()
                 try:
                     previous = None
+                    last_sent = 0.0
                     while True:
                         jpg = controller.latest_jpeg
-                        if jpg is previous:
+                        if jpg is previous and time.monotonic() - last_sent < 1.0:
                             time.sleep(0.02)
                             continue
                         previous = jpg
+                        last_sent = time.monotonic()
                         hdr = (
                             b"--frame\r\nContent-Type: image/jpeg\r\nContent-Length: "
                             + str(len(jpg)).encode("ascii")
@@ -900,6 +902,13 @@ def make_handler(controller: RealtimeStreamController, review_store: BoxReviewSt
                     )
                     b_col = GREEN if eff_cond == "NORMAL" else (RED if eff_cond == "DEFECT" else YELLOW)
                     cv2.rectangle(img, (x1, y1), (x2, y2), b_col, 5)
+                    for reg in it.get("analyzed_regions") or []:
+                        if reg.get("status") in ("NORMAL_REGION", "UNCERTAIN"):
+                            ax, ay, bx, by = (int(round(v)) for v in reg["bbox"])
+                            cv2.rectangle(img, (ax, ay), (bx, by), GREEN if reg["status"] == "NORMAL_REGION" else YELLOW, 1)
+                    for reg in it.get("damage_regions") or []:
+                        ax, ay, bx, by = (int(round(v)) for v in reg["bbox"])
+                        cv2.rectangle(img, (ax, ay), (bx, by), RED, 3)
                     n_p = int(round((it.get("ai_normal_prob") or 0.0) * 100))
                     d_p = int(round((it.get("ai_defect_prob") or 0.0) * 100))
                     tag = f"{uid} | AI:{eff_cond}({eff_cls} N:{n_p}%/D:{d_p}%) | Confirmed:{it['confirmed_class'] or 'PENDING'}"
