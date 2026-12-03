@@ -142,6 +142,43 @@ def intersection_area(a: list[float], b: list[float]) -> float:
     return ix * iy
 
 
+def evaluate_condition_safely(frame, detections, analyzer, *, fallback=False):
+    """Bridge V3 engine to V3.1 global/local analysis; fail closed."""
+    if not detections:
+        return []
+    try:
+        from local_damage_analyzer import evaluate_parcels_three_stage
+        if not analyzer.available or not analyzer.has_local_heads:
+            raise RuntimeError(analyzer.error or "V31_LOCAL_EMBEDDINGS_MISSING")
+        results = evaluate_parcels_three_stage(
+            frame, detections, analyzer, is_fallback_bbox=fallback
+        )
+        if len(results) != len(detections):
+            raise RuntimeError("CONDITION_RESULT_COUNT_MISMATCH")
+    except Exception as exc:
+        results = [{**d, "condition": "ERROR",
+                    "condition_error": f"{type(exc).__name__}: {exc}"} for d in detections]
+    normalized = []
+    for det, result in zip(detections, results):
+        obj = {**det, **result}
+        if obj.get("condition") not in ("NORMAL", "DEFECT", "REVIEW", "ERROR"):
+            obj["condition"] = "ERROR"
+            obj["condition_error"] = "INVALID_CONDITION_RESULT"
+        if fallback and obj["condition"] == "NORMAL":
+            obj["condition"] = "REVIEW"
+        if obj["condition"] == "ERROR":
+            obj.update(condition_class="REVIEW", predicted_class="REVIEW",
+                       normal_prob=0.0, defect_prob=0.0, condition_confidence=0.0,
+                       class_probs={}, damage_regions=[], analyzed_regions=[],
+                       condition_source="v3.1_error")
+        obj.setdefault("predicted_class", obj.get("condition_class", "REVIEW"))
+        obj.setdefault("condition_source", "v3.1_global_local_hybrid_experimental")
+        obj["condition_verified"] = False
+        obj["robot_ready"] = False
+        normalized.append(obj)
+    return normalized
+
+
 class ParcelDetectorEngine:
     """기존 50 Epoch 가중치를 단일 인스턴스로 관리하고 스레드 안전 추론을 제공."""
 
@@ -308,16 +345,10 @@ class ParcelDetectorEngine:
         raw_boxes.sort(key=lambda item: (round(item[0] / 80.0), item[1]))
 
         objects = []
-        crops_for_stage2 = []
-        if analyzer is not None and raw_boxes:
-            for _, _, x1, y1, x2, y2, _, _ in raw_boxes:
-                ix1, iy1, ix2, iy2 = int(round(x1)), int(round(y1)), int(round(x2)), int(round(y2))
-                px, py = int((ix2 - ix1) * 0.04), int((iy2 - iy1) * 0.04)
-                crop = frame[max(0, iy1 - py):min(h, iy2 + py), max(0, ix1 - px):min(w, ix2 + px)]
-                crops_for_stage2.append(crop if crop.size > 0 else frame)
-            stage2_results = analyzer.classify_crops_batch(crops_for_stage2)
-        else:
-            stage2_results = []
+        stage2_results = evaluate_condition_safely(
+            frame, [{"bbox": [x1, y1, x2, y2]} for _, _, x1, y1, x2, y2, _, _ in raw_boxes],
+            analyzer,
+        ) if analyzer is not None else []
 
         for idx, (cx, cy, x1, y1, x2, y2, name, score) in enumerate(raw_boxes):
             bbox = [round(x1, 1), round(y1, 1), round(x2, 1), round(y2, 1)]
@@ -333,7 +364,8 @@ class ParcelDetectorEngine:
                     "condition_confidence": c_res["condition_confidence"],
                     "class_probs": c_res["class_probs"],
                     "condition_source": c_res["condition_source"],
-                    "condition_error": c_res.get("error"),
+                    "condition_error": c_res.get("condition_error") or c_res.get("error"),
+                    **{k: c_res[k] for k in ("condition_class", "condition_verified", "global_normal_score", "global_defect_score", "local_defect_score", "damage_regions", "uncertain_regions", "analyzed_regions", "decision_reasons", "quality_metrics", "single_view_only") if k in c_res},
                 }
             elif verified and name in NORMAL_CLASSES:
                 cond, out_cls = "NORMAL", name
@@ -446,7 +478,7 @@ class ParcelDetectorEngine:
             if presence_prob >= 0.72:
                 from condition_analyzer import fallback_foreground_bbox
                 fb_box = fallback_foreground_bbox(bgr)
-                c_res = analyzer.classify_crop(bgr, fb_box)
+                c_res = evaluate_condition_safely(bgr, [{"bbox": fb_box}], analyzer, fallback=True)[0]
                 cx = round((fb_box[0] + fb_box[2]) / 2.0, 1)
                 cy = round((fb_box[1] + fb_box[3]) / 2.0, 1)
                 used_fallback = True
@@ -484,7 +516,8 @@ class ParcelDetectorEngine:
                     "condition_confidence": c_res["condition_confidence"],
                     "class_probs": c_res["class_probs"],
                     "condition_source": c_res["condition_source"],
-                    "condition_error": c_res.get("error"),
+                    "condition_error": c_res.get("condition_error") or c_res.get("error"),
+                    **{k: c_res[k] for k in ("condition_class", "condition_verified", "global_normal_score", "global_defect_score", "local_defect_score", "damage_regions", "uncertain_regions", "analyzed_regions", "decision_reasons", "quality_metrics", "single_view_only") if k in c_res},
                 }]
 
         total_ms = round((time.perf_counter() - t0) * 1000.0, 2)
@@ -543,6 +576,18 @@ class ParcelDetectorEngine:
             s_col = {"NORMAL": GREEN, "DEFECT": RED, "REVIEW": YELLOW, "ERROR": ORANGE_ERR}.get(o["condition"], YELLOW)
 
             cv2.rectangle(vis, (x1, y1), (x2, y2), b_col, lw)
+            # Draw analyzed patches, not unobserved surfaces.
+            for reg in o.get("analyzed_regions") or []:
+                if reg.get("status") not in ("NORMAL_REGION", "UNCERTAIN"):
+                    continue
+                ax, ay, bx, by = (int(round(v)) for v in reg["bbox"])
+                color = GREEN if reg["status"] == "NORMAL_REGION" else YELLOW
+                cv2.rectangle(vis, (ax, ay), (bx, by), color, 1)
+            for reg in o.get("damage_regions") or []:
+                ax, ay, bx, by = (int(round(v)) for v in reg["bbox"])
+                cv2.rectangle(vis, (ax, ay), (bx, by), RED, lw)
+                cv2.putText(vis, str(reg.get("label", "SUSPECTED DAMAGE")),
+                            (max(0, ax), max(12, ay - 4)), font, 0.42 * s, RED, 1, cv2.LINE_AA)
             arm = max(12, int(16 * s))
             cv2.line(vis, (cx - arm, cy), (cx + arm, cy), b_col, lw)
             cv2.line(vis, (cx, cy - arm), (cx, cy + arm), b_col, lw)
@@ -867,6 +912,8 @@ class BoxReviewStore:
             item["ai_normal_prob"] = ai.get("normal_prob", 0.0)
             item["ai_defect_prob"] = ai.get("defect_prob", 0.0)
             item["ai_class_probs"] = ai.get("class_probs", {})
+            for key in ("global_normal_score", "global_defect_score", "local_defect_score", "damage_regions", "analyzed_regions", "uncertain_regions", "decision_reasons", "condition_error"):
+                item[key] = ai.get(key)
             item["suggested_candidate"] = item["ai_class"]
             if item["ai_condition"] == "DEFECT":
                 item["candidate_reason"] = (
@@ -985,7 +1032,7 @@ class BoxReviewStore:
         if not analyzer.available:
             raise RuntimeError(f"Condition analyzer unavailable: {analyzer.error}")
 
-        targets = [it for it in self.items if force or it["uid"] not in self.ai_cache]
+        targets = [it for it in self.items if force or self.ai_cache.get(it["uid"], {}).get("condition_source") != "v3.1_global_local_hybrid_experimental"]
         if not targets:
             return self.summary()
 
@@ -993,8 +1040,8 @@ class BoxReviewStore:
         now_iso = datetime.now().isoformat(timespec="seconds")
         for s in range(0, len(targets), batch_size):
             chunk = targets[s:s + batch_size]
-            crops = []
             valid_its = []
+            batch_res = []
             for it in chunk:
                 uid = it["uid"]
                 if it.get("custom_upload"):
@@ -1003,18 +1050,15 @@ class BoxReviewStore:
                     conv_p = V2_DIR / "converted" / f"{uid}.jpg"
                     img_p = conv_p if conv_p.is_file() else (V2_DIR / "masked" / f"{uid}.jpg")
                 bgr = imread_safe(img_p)
-                if bgr is None:
-                    continue
-                h, w = bgr.shape[:2]
-                x1, y1, x2, y2 = [int(round(v)) for v in it["bbox_xyxy"]]
-                px, py = int((x2 - x1) * 0.04), int((y2 - y1) * 0.04)
-                crop = bgr[max(0, y1 - py):min(h, y2 + py), max(0, x1 - px):min(w, x2 + px)]
-                crops.append(crop if crop.size > 0 else bgr)
                 valid_its.append(it)
-
-            if not crops:
-                continue
-            batch_res = analyzer.classify_crops_batch(crops)
+                if bgr is None:
+                    batch_res.append({"condition": "ERROR", "predicted_class": "REVIEW",
+                                      "normal_prob": 0.0, "defect_prob": 0.0,
+                                      "class_probs": {}, "condition_error": "IMAGE_READ_ERROR"})
+                    continue
+                batch_res.extend(evaluate_condition_safely(
+                    bgr, [{"bbox": it["bbox_xyxy"]}], analyzer
+                ))
             for it, c_res in zip(valid_its, batch_res):
                 self.ai_cache[it["uid"]] = {
                     "condition": c_res["condition"],
@@ -1023,6 +1067,8 @@ class BoxReviewStore:
                     "defect_prob": c_res["defect_prob"],
                     "class_probs": c_res["class_probs"],
                     "inferred_at": now_iso,
+                    "condition_source": c_res.get("condition_source", "v3.1_error"),
+                    **{k: c_res[k] for k in ("global_normal_score", "global_defect_score", "local_defect_score", "damage_regions", "analyzed_regions", "uncertain_regions", "decision_reasons", "condition_error") if k in c_res},
                     "device": str(analyzer.device),
                 }
                 self._apply_ai_fields(it)
