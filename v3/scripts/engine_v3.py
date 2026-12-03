@@ -252,7 +252,7 @@ class ParcelDetectorEngine:
         return kept
 
     def infer_frame(self, frame: np.ndarray, conf: float = 0.25, imgsz: int = 640,
-                    wide_tiling: bool = True, condition_mode: str = "unverified_only") -> tuple[list[dict], float]:
+                    wide_tiling: bool = True, condition_mode: str = "unverified_only", fast_live: bool = False) -> tuple[list[dict], float]:
         if self.model is None:
             raise RuntimeError(self.model_status.get("error") or "MODEL_NOT_LOADED")
         h, w = frame.shape[:2]
@@ -352,7 +352,7 @@ class ParcelDetectorEngine:
             })
         if analyzer is not None and objects:
             from local_damage_analyzer import evaluate_parcels_three_stage
-            objects = evaluate_parcels_three_stage(frame, objects, analyzer)
+            objects = evaluate_parcels_three_stage(frame, objects, analyzer, fast_live=fast_live)
         infer_ms = (time.perf_counter() - t0) * 1000.0
         return objects, infer_ms
 
@@ -578,6 +578,8 @@ class RealtimeStreamController:
         self.analysis_state = "IDLE"
         self.analysis_sequence = 0
         self.analysis_capture_time = None
+        self._analysis_signature = None
+        self._analysis_regions = []
         self.state = "STOPPED"  # STOPPED | RUNNING | PAUSED | ERROR
         self.source_spec = "camera:0"
         self.conf = 0.25
@@ -657,9 +659,11 @@ class RealtimeStreamController:
         self.latest_objects = []
         self.analysis_state = state
         self.analysis_capture_time = None
+        self._analysis_signature = None
+        self._analysis_regions = []
         self.analysis_sequence += 1
         self.analysis_jpeg = make_placeholder_jpeg(state, "No current inspection result.")
-        self.metrics.update(inference_ms=0.0, analysis_fps=0.0, parcel_count=0,
+        self.metrics.update(inference_ms=0.0, analysis_fps=0.0, parcel_count=0, displaying_analyzed_frame=False,
                             max_confidence=0.0, mean_confidence=0.0, analysis_error=None)
 
     def start(self, source_spec: str | None = None, conf: float | None = None,
@@ -727,6 +731,24 @@ class RealtimeStreamController:
         ok, buf = cv2.imencode(".jpg", frame, [cv2.IMWRITE_JPEG_QUALITY, 78])
         return buf.tobytes() if ok else b""
 
+    @staticmethod
+    def _scene_signature(frame):
+        # Comparison is only for display, never classification.
+        return cv2.resize(cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY), (160, 90), interpolation=cv2.INTER_AREA)
+
+    @staticmethod
+    def _scene_matches(current, previous, regions):
+        if previous is None or current.shape != previous.shape:
+            return False
+        delta = cv2.absdiff(current, previous)
+        if float(delta.mean()) > 4.0 or float(np.mean(delta > 18)) > 0.035:
+            return False
+        for x1, y1, x2, y2 in regions:
+            d = delta[y1:y2, x1:x2]
+            if d.size and (float(d.mean()) > 4.0 or float(np.mean(d > 18)) > 0.035):
+                return False
+        return True
+
     def _loop(self, event: threading.Event) -> None:
         spec = self.source_spec
         cap = None
@@ -770,7 +792,7 @@ class RealtimeStreamController:
                         err = None
                         try:
                             objects, infer_ms = self.engine.infer_frame(
-                                frame, conf=sample["conf"], condition_mode=sample["mode"])
+                                frame, conf=sample["conf"], condition_mode=sample["mode"], fast_live=True)
                             vis = self.engine.render_frame(frame, objects, 0.0, infer_ms,
                                                            "ANALYZED FRAME", stream_state="RESULT")
                             jpg = self._preview_jpeg(vis)
@@ -790,6 +812,13 @@ class RealtimeStreamController:
                             self.latest_objects = objects
                             self.analysis_jpeg = jpg
                             self.analysis_capture_time = sample["captured"]
+                            self._analysis_signature = self._scene_signature(frame) if not err else None
+                            fh, fw = frame.shape[:2]
+                            self._analysis_regions = [
+                                (max(0, int(o["bbox"][0] * 160 / fw)), max(0, int(o["bbox"][1] * 90 / fh)),
+                                 min(160, int(np.ceil(o["bbox"][2] * 160 / fw))), min(90, int(np.ceil(o["bbox"][3] * 90 / fh))))
+                                for o in objects if "bbox" in o
+                            ]
                             self.analysis_sequence += 1
                             self.analysis_state = "ERROR" if err or any(o.get("condition") == "ERROR" for o in objects) else "RESULT"
                             confs = [o["confidence"] for o in objects]
@@ -831,7 +860,22 @@ class RealtimeStreamController:
                                     conf=self.conf, mode=self.condition_mode)
                         wake.set()
                 if running and (last_publish is None or tick - last_publish >= period * 0.9):
-                    jpg = self._preview_jpeg(frame)
+                    signature = self._scene_signature(frame)
+                    with self._lock:
+                        analyzed = self.analysis_jpeg
+                        previous = self._analysis_signature
+                        regions = list(self._analysis_regions)
+                        age = tick - self.analysis_capture_time if self.analysis_capture_time is not None else float("inf")
+                        result_ok = self.analysis_state == "RESULT"
+                    # Show the exact inspected image. Changes in scene return to live pending video.
+                    matched = result_ok and age <= 2.0 and self._scene_matches(signature, previous, regions)
+                    if matched:
+                        jpg = analyzed
+                    else:
+                        preview = frame.copy()
+                        cv2.putText(preview, "LIVE - ANALYZING / WAIT FOR RESULT", (12, 30),
+                                    cv2.FONT_HERSHEY_SIMPLEX, 0.75, YELLOW, 2, cv2.LINE_AA)
+                        jpg = self._preview_jpeg(preview)
                     now = time.perf_counter()
                     if last_preview is not None:
                         instant = 1.0 / max(now - last_preview, 0.001)
@@ -842,6 +886,7 @@ class RealtimeStreamController:
                         if not event.is_set() and self.state == "RUNNING" and epoch == self._capture_epoch:
                             if jpg:
                                 self.latest_jpeg = jpg
+                            self.metrics["displaying_analyzed_frame"] = bool(matched)
                             self.metrics["fps"] = round(fps_ema, 2)
                             self.metrics["preview_frames"] = self.metrics.get("preview_frames", 0) + 1
                 # Live camera is continuously drained; only preview encoding is throttled.
