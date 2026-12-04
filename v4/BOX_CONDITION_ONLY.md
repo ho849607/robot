@@ -21,3 +21,10 @@ python v4/train_binary_condition.py --manifest /path/to/mixed.csv --out /path/to
 ```
 
 Both runs use YOLOv8n-cls, seed 42 and default 50 epochs. Do not select thresholds using test outcomes. Use identical fresh external test images for both checkpoints. Report defect recall, normal specificity, precision, F1, accuracy, and coverage; also report group counts. No training, accuracy measurement or Windows device validation is claimed by this change. No original checkpoint overwritten. Existing Windows ZIP must be rebuilt after local verification.
+
+Compare the frozen checkpoints:
+
+```bash
+python v4/compare_binary_condition.py --public-manifest /path/to/public.csv --mixed-manifest /path/to/mixed.csv --test-manifest /path/to/fresh_real_test.csv --public-weights /path/to/public_run/runs/binary/weights/best.pt --mixed-weights /path/to/mixed_run/runs/binary/weights/best.pt --out /path/to/comparison.json --device mps
+```
+The manifests must correspond to the actual training runs; retain their hashes and checkpoint hashes locally. Test group/hash overlap with either training/validation set fails. A minimum of two real groups per class is a smoke-test gate, not evidence of generalization.
