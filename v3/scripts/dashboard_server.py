@@ -845,7 +845,7 @@ function renderRevList(){
     let b = '';
     if(it.confirmed_class){
       const isDef = ['box_dent','box_tear','box_wet'].includes(it.confirmed_class);
-      b = `<span class="badge-sm ${isDef?'b-def':'b-done'}">확정: ${it.confirmed_class}</span>`;
+      b = ['box_normal','box_dent','box_tear','box_wet'].includes(it.confirmed_class) ? `<span class="badge-sm ${isDef?'b-def':'b-done'}">확정: ${it.confirmed_class}</span>` : '<span class="badge-sm b-rev">이전 범위의 기록 · 외관 재검토 필요</span>';
     } else if(it.ai_condition === 'UNANALYZED'){
       b = '<span class="badge-sm">미분석</span>';
     } else if(it.ai_condition === 'DEFECT'){
@@ -853,7 +853,7 @@ function renderRevList(){
     } else if(it.ai_condition === 'NORMAL'){
       b = `<span class="badge-sm b-done">✅ 정상: ${it.ai_class} (${((it.ai_normal_prob||0)*100).toFixed(0)}%)</span>`;
     } else {
-      b = `<span class="badge-sm b-rev">⚠️ REVIEW (${it.ai_class||'미분석'})</span>`;
+      b = `<span class="badge-sm b-rev">⚠️ REVIEW (${it.appearance_advisory ? '참고 '+(it.appearance_class||'미확인') : (it.ai_class||'미분석')})</span>`;
     }
     return `<div class="rev-item ${idx===revIdx?'active':''}" onclick="selectRev(${idx})">
       <span><b>${it.uid}</b> <small style="color:var(--muted)">(${it.parcel_id})</small></span>${b}
@@ -911,7 +911,7 @@ function renderCurrentRev(){
     cb.style.borderColor = '#10b981';
     cb.style.background = 'rgba(16,185,129,.15)';
     cb.style.color = '#a7f3d0';
-    cb.innerHTML = `<b>✅ AI 판정: 정상 상자 (<code>${it.ai_class}</code> · 정상 ${(it.ai_normal_prob*100).toFixed(1)}%)</b><br>${it.candidate_reason}`;
+    cb.innerHTML = `<b>✅ AI 판정: 정상 상자 (<code>${it.ai_class}</code> · 정상 ${it.ai_normal_prob==null?'미측정':(it.ai_normal_prob*100).toFixed(1)+'%'})</b><br>${it.candidate_reason}`;
   } else {
     cb.className = 'alert info';
     cb.style.borderColor = '#facc15';
