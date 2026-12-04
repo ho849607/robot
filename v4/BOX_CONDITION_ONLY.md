@@ -1,0 +1,23 @@
+# V4.1 box-only inspection
+
+The dashboard requests class 0 from the existing V4 detector. Shipping label position is not a condition criterion. Historical dual-mode evaluation code remains available. The default camera/photo/review paths display CLIP appearance estimates as advisory; final verdict is REVIEW until a supervised classifier is available. Robot control remains disabled. A binary classifier cannot identify a specific defect type or damage region.
+
+## Data candidates
+- Gabriel8/cardboard-box-anomaly-detection: https://huggingface.co/datasets/Gabriel8/cardboard-box-anomaly-detection — 553 real images of 43 distinct boxes (13 normal, 30 anomalous), filenames encode physical box ID. CC BY-NC-SA 4.0, research/noncommercial only. Review anomaly categories and crop boxes before use. Retain physical ID across every view and split.
+- https://huggingface.co/datasets/HassanBinAli/Damaged_Parcel_boxes — 843 rows, but image field is a string pointing to unavailable original Colab/Drive paths; empty README. Excluded unless image bytes, label mapping and rights are independently verified.
+- Roboflow Damaged Box Detection: binary classification candidate; check original source, image rights, grouping and near-duplicates before download.
+- Parcel3D: synthetic research candidate; confirm licensing of source assets. Synthetic only in training.
+- Local Drive: 141 box photos and box/shipping-label annotations; those annotations are NOT damage ground truth. Use class 0 to crop, mask sensitive labels, manually confirm visible normal/defect and physical box ID. Generated dented/wet data (50 each) belongs only in training; do not invent tear labels.
+
+Do not combine multiple mirrors of the same images. Do not commit private photos or downloaded datasets. Keep academic/noncommercial datasets and checkpoints separate from commercial artifacts.
+
+## Training and comparison
+Create local reviewed CSV (image,class,group,source,split,confirmed,license), with paths relative to CSV. source=real/synthetic; group identifies a physical parcel or original image lineage. Add dataset prefix to each group, but use identical IDs for duplicates across sources. Use box_normal or box_defect. All validation and test groups must be real and disjoint. Use a genuinely new physical-box test set for public-only vs mixed comparisons, not previously inspected development test data. Existing 3 physical boxes are insufficient for robust evaluation. Review exact and perceptual duplicates and class balance.
+
+Run:
+```bash
+python v4/train_binary_condition.py --manifest /path/to/public.csv --out /path/to/public_run --device mps
+python v4/train_binary_condition.py --manifest /path/to/mixed.csv --out /path/to/mixed_run --device mps
+```
+
+Both runs use YOLOv8n-cls, seed 42 and default 50 epochs. Do not select thresholds using test outcomes. Use identical fresh external test images for both checkpoints. Report defect recall, normal specificity, precision, F1, accuracy, and coverage; also report group counts. No training, accuracy measurement or Windows device validation is claimed by this change. No original checkpoint overwritten. Existing Windows ZIP must be rebuilt after local verification.
