@@ -17,6 +17,8 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 REQUIREMENTS = ROOT / "requirements.txt"
 MODEL = ROOT / "v4/models/package_damage_public_best.pt"
+REFERENCE = ROOT / "v4/models/normal_reference.npz"
+REFERENCE_CLIP = ROOT / "v3/models/clip_vit_b32_condition.pt"
 
 
 def available_port() -> int:
@@ -52,8 +54,8 @@ def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("--setup-only", action="store_true")
     args = parser.parse_args()
-    if not MODEL.is_file():
-        raise RuntimeError("Damage model file is missing. Extract the full ZIP before launching.")
+    if not all(path.is_file() for path in (MODEL, REFERENCE, REFERENCE_CLIP)):
+        raise RuntimeError("A model or reference file is missing. Extract the full ZIP before launching.")
     python = ensure_environment()
     if args.setup_only:
         print("Setup complete. Run start_windows.bat.", flush=True)
@@ -65,6 +67,8 @@ def main() -> int:
         print("Port 8790 belongs to another server. Use the NEW browser tab shown above.", flush=True)
     env = os.environ.copy()
     env["PARCELVISION_PACKAGE_DAMAGE"] = str(MODEL)
+    env["PARCELVISION_NORMAL_REFERENCE"] = str(REFERENCE)
+    env["PARCELVISION_REFERENCE_CLIP"] = str(REFERENCE_CLIP)
     try:
         return subprocess.run([str(python), str(ROOT / "v3/scripts/dashboard_server.py"),
                                "--host", "127.0.0.1", "--port", str(port),

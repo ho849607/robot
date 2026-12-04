@@ -175,7 +175,11 @@ class ParcelDetectorEngine:
             checkpoint = Path(public_damage).expanduser().resolve()
             if not checkpoint.is_file():
                 raise FileNotFoundError(f"Public package damage checkpoint missing: {checkpoint}")
-            self.supervised = PublicDamageInspector(checkpoint, self.device)
+            reference_path = os.environ.get("PARCELVISION_NORMAL_REFERENCE")
+            clip_weights = os.environ.get("PARCELVISION_REFERENCE_CLIP")
+            self.supervised = PublicDamageInspector(checkpoint, self.device,
+                                                    reference_path=reference_path,
+                                                    clip_weights=clip_weights)
             self.model = self.supervised.detector
             sha = sha256_file(checkpoint)
             self.model_status.update(
@@ -184,6 +188,7 @@ class ParcelDetectorEngine:
                 inspection_scope="box_condition_only", condition_weights_path=str(checkpoint),
                 condition_weights_sha256=sha, supervised_condition_ready=True,
                 stage2_clip_ready=None, condition_model_verified=False,
+                normal_reference_ready=self.supervised.reference_bank is not None,
                 v3_legacy_weights_preserved=DEFAULT_WEIGHTS.is_file(),
                 error=None,
             )

@@ -208,7 +208,7 @@ pre{background:#070b14;border:1px solid var(--border);border-radius:8px;padding:
         <div id="dropZone" class="dropzone" onclick="document.getElementById('photoInput').click()">
           <input id="photoInput" type="file" accept=".jpg,.jpeg,.png,.heic,.HEIC" style="display:none" onchange="handlePhotoFiles(this.files)">
           <div style="font-size:16px;font-weight:700;color:#93c5fd;margin-bottom:6px">여기를 클릭하거나 택배 사진을 드래그 &amp; 드롭하세요 (Ctrl+V / Cmd+V 붙여넣기 지원)</div>
-          <div style="font-size:12px;color:var(--muted)">YOLO 박스 위치 검출 + 외관 분석. <b>정상(초록)</b> / <b>불량(빨강)</b> / <b>검토 필요(노랑)</b>. 미검증 CLIP 결과는 참고 추정이며 최종 판정은 검토 필요입니다.</div>
+          <div id="photoModelGuide" style="font-size:12px;color:var(--muted)">박스 외관 분석: <b>정상(초록)</b> / <b>불량(빨강)</b> / <b>검토 필요(노랑)</b>.</div>
         </div>
         <div class="video-wrap" style="margin-top:14px;min-height:420px">
           <img id="photoResultImg" alt="업로드된 택배 분석 결과가 여기에 표시됩니다" style="display:none">
@@ -391,6 +391,9 @@ function renderStatus(d){
 
   const hm = document.getElementById('hdrModel');
   if(ms.inspection_mode === 'V4_PUBLIC_DAMAGE'){
+    document.getElementById('photoModelGuide').textContent = ms.normal_reference_ready
+      ? '공개 파손 모델 + 정상 참고 모델: 외관 손상만 판단합니다. 경계 점수는 두 모델의 근거를 함께 확인합니다.'
+      : '공개 파손 모델: 80% 미만 점수는 재검토합니다.';
     const modeOptions = document.getElementById('selCondMode').options;
     modeOptions[0].textContent = '📦 박스 외관 자동 판별 (파손 모델)';
     modeOptions[1].textContent = '🔍 박스 외관 자동 판별 · 기본';
@@ -440,7 +443,9 @@ function renderStatus(d){
 
   const hcm = document.getElementById('hdrCondMode');
   if(ms.inspection_mode === 'V4_PUBLIC_DAMAGE' && d.condition_mode !== 'unverified_only'){
-    hcm.textContent = '판별 모드: 외관 파손 모델 · 초록 정상 / 빨강 불량 / 노랑 경계';
+    hcm.textContent = ms.normal_reference_ready
+      ? '판별 모드: 파손 모델 + 정상 참고 모델 · 초록 정상 / 빨강 불량 / 노랑 경계'
+      : '판별 모드: 외관 파손 모델 · 초록 정상 / 빨강 불량 / 노랑 경계';
     hcm.className = 'pill ok';
   } else if(d.condition_mode === 'v4_hybrid'){
     hcm.textContent = '판별 모드: V4 외관 참고 모드 (CLIP 미검증 · 최종 판정 보류)';
@@ -596,8 +601,11 @@ async function handlePhotoFiles(files){
       </div>`;
     }).join('');
     const defList = (o.defect_reasons && o.defect_reasons.length) ? o.defect_reasons.join(', ') : '없음';
+    const ref = o.reference_evidence;
     const scoreLine = o.appearance_source === 'public_package_damage_detector'
-      ? `• 판별 모델: <b style="color:${o.appearance_class==='box_defect'?'#fca5a5':'#34d399'}">${o.appearance_class==='box_defect'?'불량':'정상'} · ${((o.confidence||0)*100).toFixed(1)}%</b> (80% 미만 재검토)<br>`
+      ? `• 공개 모델: <b style="color:${o.appearance_class==='box_defect'?'#fca5a5':'#34d399'}">${o.appearance_class==='box_defect'?'불량':'정상'} · ${((o.confidence||0)*100).toFixed(1)}%</b>${ref && ref.reference_similarity !== undefined
+          ? ` / 정상 참고 유사도 ${(ref.reference_similarity*100).toFixed(1)}% / 별도 시각 모델 정상 지표 ${(ref.independent_normal_score*100).toFixed(1)}%`
+          : ''}<br>`
       : `• 외관 점수: 정상 <b style="color:#34d399">${o.normal_prob==null?'미측정':(o.normal_prob*100).toFixed(1)+'%'}</b> / 불량 <b style="color:#fca5a5">${o.defect_prob==null?'미측정':(o.defect_prob*100).toFixed(1)+'%'}</b><br>`;
     return `<div style="background:var(--panel2);padding:12px;border-radius:10px;border:1px solid var(--border);margin-bottom:10px">
       <div style="display:flex;justify-content:space-between;margin-bottom:8px">

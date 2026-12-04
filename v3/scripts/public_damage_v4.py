@@ -13,7 +13,9 @@ import numpy as np
 
 
 class PublicDamageInspector:
-    def __init__(self, weights: str | Path, device: str):
+    def __init__(self, weights: str | Path, device: str,
+                 reference_path: str | Path | None = None,
+                 clip_weights: str | Path | None = None):
         from ultralytics import YOLO
 
         self.detector = YOLO(str(weights))
@@ -22,9 +24,43 @@ class PublicDamageInspector:
         self.body = self.detector
         self.device = device
         self.lock = threading.Lock()
+        self.reference_bank = None
+        self.reference_clip_weights = None
+        self.reference_analyzer = None
+        self.reference_lock = threading.Lock()
+        if reference_path is not None:
+            with np.load(reference_path, allow_pickle=False) as data:
+                bank = data["embeddings"].astype(np.float32)
+            if bank.ndim != 2 or bank.shape[1] != 512 or bank.shape[0] < 10 or not np.isfinite(bank).all():
+                raise ValueError("Invalid normal-box reference bank")
+            if clip_weights is None or not Path(clip_weights).is_file():
+                raise FileNotFoundError("Normal-box reference encoder weights are missing")
+            self.reference_bank = bank
+            self.reference_clip_weights = Path(clip_weights)
         with self.lock:
             self.detector.predict(np.zeros((640, 640, 3), dtype=np.uint8), imgsz=640,
                                   device=device, verbose=False)
+
+    def _reference_evidence(self, frame: np.ndarray, box: list[float]) -> dict | None:
+        if getattr(self, "reference_bank", None) is None:
+            return None
+        x1, y1, x2, y2 = map(int, box)
+        crop = frame[max(0, y1):y2, max(0, x1):x2]
+        if min(crop.shape[:2]) < 32:
+            return None
+        with self.reference_lock:
+            if self.reference_analyzer is None:
+                from condition_analyzer import ParcelConditionAnalyzer
+                self.reference_analyzer = ParcelConditionAnalyzer(
+                    device=self.device, weights_path=self.reference_clip_weights)
+                if not self.reference_analyzer.available:
+                    raise RuntimeError(self.reference_analyzer.error)
+            emb = self.reference_analyzer.encode_crops_batch([crop], [True])
+            similarity = float((emb.cpu().numpy()[0] @ self.reference_bank.T).max())
+            normal_score = self.reference_analyzer.score_v4_box_from_emb(emb)[0]["box_normal"]
+        return {"reference_similarity": round(similarity, 4),
+                "independent_normal_score": round(normal_score, 4),
+                "reference_count": len(self.reference_bank)}
 
     def inspect(self, frame: np.ndarray, conf: float = 0.30,
                 condition_mode: str = "ai_clip") -> tuple[list[dict], float]:
@@ -56,9 +92,37 @@ class PublicDamageInspector:
         for i, (box, score, label) in enumerate(kept):
             x1, y1, x2, y2 = [round(v, 1) for v in box]
             cx, cy = round((x1 + x2) / 2, 1), round((y1 + y2) / 2, 1)
-            hold = condition_mode == "unverified_only" or score < .80
+            reference_evidence = None
+            corroborated = False
+            competing_damage = any(other_label == "damaged" and other_score >= .30
+                                   and _iou(box, other_box) >= .40
+                                   for other_box, other_score, other_label in found)
+            if (label == "normal" and .70 <= score < .80
+                    and condition_mode != "unverified_only" and not competing_damage):
+                try:
+                    reference_evidence = self._reference_evidence(frame, box)
+                    corroborated = bool(reference_evidence
+                                        and reference_evidence["reference_similarity"] >= .95
+                                        and reference_evidence["independent_normal_score"] >= .90)
+                except Exception as exc:
+                    reference_evidence = {"error": f"{exc.__class__.__name__}: {exc}"}
+            hold = condition_mode == "unverified_only" or (score < .80 and not corroborated)
             status = "REVIEW" if hold else ("DEFECT" if label == "damaged" else "NORMAL")
             cls = "REVIEW" if hold else ("box_defect" if label == "damaged" else "box_normal")
+            if condition_mode == "unverified_only":
+                reason = "박스 검출 전용 모드가 선택되어 외관 판정을 보류했습니다"
+            elif corroborated:
+                reason = (f"공개 모델 정상 점수 {score*100:.1f}%, 정상 참고 유사도 "
+                          f"{reference_evidence['reference_similarity']*100:.1f}%, "
+                          f"별도 시각 모델 정상 지표 {reference_evidence['independent_normal_score']*100:.1f}%")
+            elif hold:
+                reason = (f"판별 모델 {label} 점수 {score*100:.1f}%: 80% 기준 미달 — "
+                          "보이는 모서리와 박스 면의 눌림·찢어짐을 확인하세요")
+                if reference_evidence and "reference_similarity" in reference_evidence:
+                    reason += (f" (정상 참고 유사도 {reference_evidence['reference_similarity']*100:.1f}%, "
+                               f"시각 모델 정상 지표 {reference_evidence['independent_normal_score']*100:.1f}%)")
+            else:
+                reason = f"판별 모델 {label} 점수 {score*100:.1f}%: 외관 파손 기준 판정"
             objects.append({
                 "object_id": i, "class": "parcel", "detector_class": "box",
                 "confidence": round(score, 4), "bbox": [x1, y1, x2, y2],
@@ -75,10 +139,8 @@ class PublicDamageInspector:
                 "condition_verified": False, "robot_ready": False,
                 # Detection-class confidence is not a calibrated binary probability.
                 "normal_prob": None, "defect_prob": None, "class_probs": {},
-                "decision_reasons": ["보수 모드가 선택되어 자동 판정을 보류했습니다" if condition_mode == "unverified_only"
-                                     else f"판별 모델 {label} 점수 {score*100:.1f}%: " +
-                                          ("80% 기준 미달 — 보이는 모서리와 박스 면의 눌림·찢어짐을 확인하세요"
-                                           if hold else "외관 파손 기준 판정")],
+                "reference_evidence": reference_evidence,
+                "decision_reasons": [reason],
                 "defect_reasons": ["box_defect"] if status == "DEFECT" else [],
                 "damage_regions": [], "analyzed_regions": [], "label_regions": [],
             })

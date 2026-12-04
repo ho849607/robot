@@ -18,10 +18,11 @@ class FakeBox:
 
 
 class PublicDamageTests(unittest.TestCase):
-    def inspect(self, boxes, mode="ai_clip"):
+    def inspect(self, boxes, mode="ai_clip", evidence=None):
         inspector = PublicDamageInspector.__new__(PublicDamageInspector)
         inspector.device = "cpu"
         inspector.lock = threading.Lock()
+        inspector._reference_evidence = lambda frame, box: evidence
 
         class FakeDetector:
             def predict(self, *args, **kwargs):
@@ -44,6 +45,17 @@ class PublicDamageTests(unittest.TestCase):
         self.assertEqual(self.inspect([FakeBox([50,50,450,450],1,.70)])[0]["condition"], "REVIEW")
         self.assertEqual(self.inspect([FakeBox([50,50,450,450],0,.92)],"unverified_only")[0]["condition"], "REVIEW")
         self.assertEqual(self.inspect([]), [])
+
+    def test_borderline_normal_requires_independent_agreement_and_no_damage_conflict(self):
+        normal = FakeBox([50, 50, 450, 450], 1, .77)
+        yes = {"reference_similarity": .953, "independent_normal_score": .943, "reference_count": 21}
+        no = {"reference_similarity": .951, "independent_normal_score": .80, "reference_count": 21}
+        self.assertEqual(self.inspect([normal], evidence=yes)[0]["condition"], "NORMAL")
+        self.assertEqual(self.inspect([normal], evidence=no)[0]["condition"], "REVIEW")
+        self.assertEqual(self.inspect([normal], mode="unverified_only", evidence=yes)[0]["condition"], "REVIEW")
+        overlapping_damage = FakeBox([55, 55, 440, 440], 0, .40)
+        self.assertEqual(self.inspect([normal, overlapping_damage], evidence=yes)[0]["condition"], "REVIEW")
+        self.assertEqual(self.inspect([FakeBox([50, 50, 450, 450], 0, .93)], evidence=yes)[0]["condition"], "DEFECT")
 
 
 if __name__ == "__main__":
