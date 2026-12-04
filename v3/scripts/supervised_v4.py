@@ -10,6 +10,7 @@ import numpy as np
 
 DETECT_NAMES = {0: "box", 1: "label_top", 2: "label_side"}
 BODY_NAMES = {"box_normal", "box_dent", "box_tear", "box_wet"}
+BINARY_BODY_NAMES = {"box_normal", "box_defect"}
 
 
 def combine(label_status: str, body_status: str) -> str:
@@ -80,7 +81,7 @@ class SupervisedInspector:
         self.body = YOLO(str(self.condition_path)) if (self.condition_path and self.condition_path.is_file()) else None
         if self.body is not None:
             names = set(self.body.names.values())
-            if not names <= BODY_NAMES or "box_normal" not in names or len(names) < 2:
+            if not ((names <= BODY_NAMES and "box_normal" in names and len(names) >= 2) or (appearance_only and names == BINARY_BODY_NAMES)):
                 raise ValueError(f"Unexpected V4 condition class map: {self.body.names}")
 
         # Warm up detector once on fixed 640x640 dummy image to avoid first-frame MPS/CUDA compile stall
@@ -239,7 +240,7 @@ class SupervisedInspector:
                     if probs[body_class] >= 0.80:
                         if body_class != "box_normal":
                             body_status = "DEFECT"
-                        elif set(probs) == BODY_NAMES:
+                        elif set(probs) == BODY_NAMES or (appearance_only and set(probs) == BINARY_BODY_NAMES):
                             body_status = "NORMAL"
                         else:
                             reasons.append("일부 파손 클래스(찢어짐 등) 미학습으로 정상 확정 보류")
