@@ -391,6 +391,10 @@ function renderStatus(d){
 
   const hm = document.getElementById('hdrModel');
   if(ms.inspection_mode === 'V4_PUBLIC_DAMAGE'){
+    const modeOptions = document.getElementById('selCondMode').options;
+    modeOptions[0].textContent = '📦 박스 외관 자동 판별 (파손 모델)';
+    modeOptions[1].textContent = '🔍 박스 외관 자동 판별 · 기본';
+    modeOptions[2].textContent = '🔒 박스 검출만 하기 (재검토)';
     hm.textContent = `모델: 박스 파손 판별 활성 (${ms.device || '-'})`;
     hm.className = 'pill ' + (ms.state==='LOADED' ? 'ok' : 'err');
   } else if(ms.inspection_mode === 'V4_SUPERVISED'){
