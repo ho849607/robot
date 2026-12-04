@@ -28,3 +28,19 @@ Compare the frozen checkpoints:
 python v4/compare_binary_condition.py --public-manifest /path/to/public.csv --mixed-manifest /path/to/mixed.csv --test-manifest /path/to/fresh_real_test.csv --public-weights /path/to/public_run/runs/binary/weights/best.pt --mixed-weights /path/to/mixed_run/runs/binary/weights/best.pt --out /path/to/comparison.json --device mps
 ```
 The manifests must correspond to the actual training runs; retain their hashes and checkpoint hashes locally. Test group/hash overlap with either training/validation set fails. A minimum of two real groups per class is a smoke-test gate, not evidence of generalization.
+
+## Automated HF research run (new grouped split)
+The dataset card explicitly reports the original anomaly-detection split: train 1 good; test 166 good and 386 bad. A supervised binary classifier requires a new physical-box-disjoint partition of all source images; results are not comparable to the original benchmark. Download is approximately 2.04 GB according to the card. Source crop labels are physical-box labels, not necessarily visible defects in each view.
+
+From a local clone of this branch, using the existing ParcelVision virtual environment:
+```bash
+python -m pip install huggingface_hub
+python v4/run_box_experiment.py --detector /path/to/label_detector_best.pt --out /path/to/new_run --device mps --epochs 50 --accept-noncommercial
+```
+This prepares and trains a public-only binary classifier, evaluates the new held-out split at threshold 0.80, reports coverage and class metrics, stores the best checkpoint and a report with hashes. It does not overwrite any old weights. To include the local Drive data, first download the folder privately and run:
+```bash
+python v4/prepare_local_box_review.py --drive-dir /path/to/downloaded_drive_folder --out /path/to/local_review --existing-manifest /path/to/v2_original_manifest.csv
+```
+The existing manifest flag is optional. Without it, manually supply true physical parcel IDs (local_ prefix). Review the private crops, fill class, license/usage authorization, and confirmed=yes only for valid photos. Then run the same experiment command with a NEW output folder and `--local-reviewed /path/to/local_review/local_review.csv`. The public and mixed checkpoints share the same HF train/val/test partition, with the local crops added only to mixed training. The common test is a new public holdout, not independent local field validation. For genuinely fresh local evaluation use compare_binary_condition.py with a reviewed local holdout manifest of different physical boxes. Do not use the old three-box development data as an independent field test.
+
+To preview, point PARCELVISION_V4_DETECTOR to the existing detector and PARCELVISION_V4_CONDITION to the new public or mixed best.pt, then launch v3/scripts/dashboard_server.py. Keep the prior offline CLIP weights in the clone's v3/models for the low-confidence presence guard. Keep private images, checkpoints and source data local; verify dataset rights before sharing derived weights. No completed training is claimed by this commit.
