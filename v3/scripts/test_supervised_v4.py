@@ -124,5 +124,66 @@ class SupervisedV4Tests(unittest.TestCase):
         self.assertEqual(objs[0]["condition"], "REVIEW")
 
 
+    def test_clip_advice_never_finalizes_appearance(self):
+        import threading
+        insp = SupervisedInspector.__new__(SupervisedInspector)
+        insp.lock = threading.Lock()
+        insp.device = "cpu"
+        insp.body = None
+
+        class FakeDet:
+            def __init__(self, label):
+                self.label = label
+            def predict(self, *args, **kwargs):
+                return [_FakeDetPred([
+                    _FakeBox([50, 50, 450, 450], 0, 0.95),
+                    _FakeBox([120, 80, 320, 200], self.label, 0.92),
+                ])]
+
+        class FakeClip:
+            available = True
+            def encode_crops_batch(self, crops, flags):
+                return crops
+            def score_v4_box_from_emb(self, emb):
+                return [{"box_normal": .03, "box_dent": .89,
+                         "box_tear": .04, "box_wet": .04} for _ in emb]
+
+        insp.experimental_analyzer = FakeClip()
+        frame = np.full((500, 500, 3), 160, dtype=np.uint8)
+        insp.detector = FakeDet(1)
+        o = insp.inspect(frame, condition_mode="v4_hybrid")[0][0]
+        self.assertEqual(o["appearance_condition"], "DEFECT")
+        self.assertEqual(o["appearance_final_condition"], "REVIEW")
+        self.assertTrue(o["appearance_advisory"])
+        self.assertEqual(o["condition"], "REVIEW")
+        self.assertEqual(o["defect_reasons"], [])
+        self.assertFalse(o["condition_verified"])
+
+        insp.detector = FakeDet(2)
+        o = insp.inspect(frame, condition_mode="v4_hybrid")[0][0]
+        self.assertEqual(o["condition"], "DEFECT")
+        self.assertEqual(o["defect_reasons"], ["box_orientation"])
+
+    def test_untrained_appearance_scores_are_not_zero_percent(self):
+        import threading
+        insp = SupervisedInspector.__new__(SupervisedInspector)
+        insp.lock = threading.Lock()
+        insp.device = "cpu"
+        insp.body = None
+        insp.experimental_analyzer = None
+        class FakeDet:
+            def predict(self, *args, **kwargs):
+                return [_FakeDetPred([
+                    _FakeBox([50, 50, 450, 450], 0, .95),
+                    _FakeBox([120, 80, 320, 200], 1, .92),
+                ])]
+        insp.detector = FakeDet()
+        o = insp.inspect(np.zeros((500,500,3), dtype=np.uint8), condition_mode="ai_clip")[0][0]
+        self.assertIsNone(o["normal_prob"])
+        self.assertIsNone(o["defect_prob"])
+        self.assertEqual(o["condition"], "REVIEW")
+        self.assertFalse(o["condition_verified"])
+
+
 if __name__ == "__main__":
     unittest.main()
