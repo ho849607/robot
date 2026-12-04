@@ -169,6 +169,25 @@ class ParcelDetectorEngine:
             "stage2_clip_ready": False,
             "error": None,
         }
+        public_damage = os.environ.get("PARCELVISION_PACKAGE_DAMAGE")
+        if public_damage:
+            from public_damage_v4 import PublicDamageInspector
+            checkpoint = Path(public_damage).expanduser().resolve()
+            if not checkpoint.is_file():
+                raise FileNotFoundError(f"Public package damage checkpoint missing: {checkpoint}")
+            self.supervised = PublicDamageInspector(checkpoint, self.device)
+            self.model = self.supervised.detector
+            sha = sha256_file(checkpoint)
+            self.model_status.update(
+                state="LOADED", weights_path=str(checkpoint), weights_name=checkpoint.name,
+                sha256=sha, classes={0: "box"}, inspection_mode="V4_PUBLIC_DAMAGE",
+                inspection_scope="box_condition_only", condition_weights_path=str(checkpoint),
+                condition_weights_sha256=sha, supervised_condition_ready=True,
+                stage2_clip_ready=None, condition_model_verified=False,
+                v3_legacy_weights_preserved=DEFAULT_WEIGHTS.is_file(),
+                error=None,
+            )
+            return
         env_det = os.environ.get("PARCELVISION_V4_DETECTOR")
         if env_det and env_det.strip().lower() in ("0", "none", "false", "legacy"):
             det_v4 = None

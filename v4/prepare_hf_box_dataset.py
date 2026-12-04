@@ -53,7 +53,11 @@ def main():
     p.add_argument("--hf-dir", type=Path, help="Existing downloaded HF tree; skip download")
     p.add_argument("--local-reviewed", type=Path, help="Reviewed local single-box crop CSV; train only")
     p.add_argument("--accept-noncommercial", action="store_true")
+    p.add_argument("--accept-anomaly-label-mismatch", action="store_true",
+                   help="Research only: bad contains unassembled flat cardboard and is NOT physical damage")
     a = p.parse_args()
+    if not a.accept_anomaly_label_mismatch:
+        p.error("This anomaly dataset contains flat/unassembled cardboard labeled bad; it is unsuitable as box damage ground truth. Use the reviewed damage dataset instead.")
     if not a.accept_noncommercial:
         p.error("Read dataset license and pass --accept-noncommercial for noncommercial research only")
     if a.out.exists():

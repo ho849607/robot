@@ -22,7 +22,10 @@ def main():
     p.add_argument("--hf-dir",type=Path)
     p.add_argument("--local-reviewed",type=Path)
     p.add_argument("--accept-noncommercial",action="store_true")
+    p.add_argument("--accept-anomaly-label-mismatch",action="store_true")
     a=p.parse_args()
+    if not a.accept_anomaly_label_mismatch:
+        p.error("HF anomaly 'bad' includes unassembled flat cardboard; do not train it as physical box damage")
     if not a.accept_noncommercial:
         p.error("Noncommercial research only: explicitly accept dataset terms")
     out=a.out.resolve()
@@ -30,7 +33,8 @@ def main():
         raise FileExistsError(out)
     out.mkdir(parents=True)
     data=out/"data"
-    opts=["--out",data,"--detector",a.detector.resolve(),"--device",a.device,"--accept-noncommercial"]
+    opts=["--out",data,"--detector",a.detector.resolve(),"--device",a.device,
+          "--accept-noncommercial","--accept-anomaly-label-mismatch"]
     if a.hf_dir:
         opts+=["--hf-dir",a.hf_dir.resolve()]
     if a.local_reviewed:

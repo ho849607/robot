@@ -30,7 +30,7 @@ DASHBOARD_HTML = r"""<!doctype html>
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<title>ParcelVision AI V4 — 지도학습 이중 판정 실시간 관제 & 검사 이력 대시보드</title>
+<title>ParcelVision AI V4 — 박스 외관 파손 검사</title>
 <style>
 :root{
   --bg:#0b1120;--panel:#131c31;--panel2:#1b2742;--border:#2c3b5e;
@@ -111,7 +111,7 @@ pre{background:#070b14;border:1px solid var(--border);border-radius:8px;padding:
     <h1>ParcelVision AI V4</h1>
     <span id="hdrModel" class="pill">모델 확인 중...</span>
     <span id="hdrCam" class="pill">카메라 대기</span>
-    <span id="hdrCondMode" class="pill ok">판별 모드: V4 이중 판정 실시간 분석</span>
+    <span id="hdrCondMode" class="pill ok">판별 모드: 박스 외관 파손 분석</span>
   </div>
   <div class="tabs">
     <button id="tabBtnDash" class="tab-btn active" onclick="switchTab('dash')">📹 실시간 카메라 대시보드</button>
@@ -513,7 +513,7 @@ async function handlePhotoFiles(files){
   if(!f) return;
   const vb = document.getElementById('photoVerdictBanner');
   vb.className = 'alert info';
-  vb.innerHTML = `<b>${f.name}</b> 분석 중... (1단계 YOLO 위치 검출 + 2단계 외관 정상·불량 판별)`;
+  vb.innerHTML = `<b>${f.name}</b> 박스 외관 파손 분석 중...`;
   const buf = await f.arrayBuffer();
   const r = await fetch('/api/analyze_photo?name=' + encodeURIComponent(f.name), {
     method: 'POST',

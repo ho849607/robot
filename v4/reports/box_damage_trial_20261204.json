@@ -1,0 +1,60 @@
+{
+  "test": {
+    "normal_real": 46,
+    "damaged_synthetic": 4,
+    "extra_unlabeled": 1
+  },
+  "threshold": 0.8,
+  "limitations": "Synthetic damage holdout and one old normal physical box; no independent real-damage test. Public teacher pseudo-boxes used on synthetic images; cannot claim deployable improvement.",
+  "public": {
+    "sha256": "84c9b943672e676f32c97dc36a81aae8766bdd96646e1b5e552de17aebca289c",
+    "counts": {
+      "normal_real/REVIEW": 2,
+      "normal_real/normal": 44,
+      "damaged_synthetic/damaged": 3,
+      "damaged_synthetic/REVIEW": 1,
+      "extra_unlabeled/REVIEW": 1
+    },
+    "wrong_confident_or_extra": [
+      [
+        "IMG_8810.webp",
+        "REVIEW",
+        0.696
+      ]
+    ]
+  },
+  "finetuned": {
+    "sha256": "df852f04db52c77b3b86d01c8c6f50b4b5a043f6d95bac2261a88f086e906a4b",
+    "counts": {
+      "normal_real/REVIEW": 4,
+      "normal_real/normal": 42,
+      "damaged_synthetic/damaged": 3,
+      "damaged_synthetic/REVIEW": 1,
+      "extra_unlabeled/REVIEW": 1
+    },
+    "wrong_confident_or_extra": [
+      [
+        "IMG_8810.webp",
+        "REVIEW",
+        0.391
+      ]
+    ]
+  },
+  "training": {
+    "epochs": 5,
+    "base_model": "cvtechniques/PackageDamage",
+    "device": "cpu",
+    "normal_real_groups": 3,
+    "synthetic_damage_lineages": 14,
+    "split_counts": {
+      "train/1": 43,
+      "val/1": 52,
+      "test/1": 46,
+      "val/0": 4,
+      "test/0": 4,
+      "train/0": 42
+    },
+    "selected_for_windows_package": false,
+    "reason": "No real damaged holdout; real normal confirmed results regressed 44/46 to 42/46 and new photo score fell."
+  }
+}

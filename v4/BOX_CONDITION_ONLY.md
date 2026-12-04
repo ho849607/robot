@@ -1,48 +1,28 @@
-# V4.1 box-only inspection
+# V4 박스 외관 파손 판정
 
-The dashboard requests class 0 from the existing V4 detector. Shipping label position is not a condition criterion. Historical dual-mode evaluation code remains available. The default camera/photo/review paths display CLIP appearance estimates as advisory; final verdict is REVIEW until a supervised classifier is available. Robot control remains disabled. A binary classifier cannot identify a specific defect type or damage region.
+운송장 위치와 상자 방향은 판정에 사용하지 않습니다. 박스가 보이고 외관상 찌그러짐·찢어짐 등 구조 손상이 보이면 `box_defect`, 외관 손상이 보이지 않으면 `box_normal`입니다. 화면에서 판단하기 어려우면 `REVIEW`입니다. 운송장은 사용자의 요청에 따라 사진에서 가리지 않습니다.
 
-## Data candidates
-- Gabriel8/cardboard-box-anomaly-detection: https://huggingface.co/datasets/Gabriel8/cardboard-box-anomaly-detection — 553 real images of 43 distinct boxes (13 normal, 30 anomalous), filenames encode physical box ID. CC BY-NC-SA 4.0, research/noncommercial only. Review anomaly categories and crop boxes before use. Retain physical ID across every view and split.
-- https://huggingface.co/datasets/HassanBinAli/Damaged_Parcel_boxes — 843 rows, but image field is a string pointing to unavailable original Colab/Drive paths; empty README. Excluded unless image bytes, label mapping and rights are independently verified.
-- Roboflow Damaged Box Detection: binary classification candidate; check original source, image rights, grouping and near-duplicates before download.
-- Parcel3D: synthetic research candidate; confirm licensing of source assets. Synthetic only in training.
-- Local Drive: original box photos and box/shipping-label annotations; those annotations are NOT damage ground truth. Use class 0 to crop, manually confirm visible normal/defect and physical box ID. Generated dented data can enter training after review; wet-only examples are excluded from this physical-damage rule. Do not invent tear labels.
+## 실제 확인한 자료
 
-Do not combine multiple mirrors of the same images. Do not commit private photos or downloaded datasets. Keep academic/noncommercial datasets and checkpoints separate from commercial artifacts.
+- 받은 Windows 패키지의 `label_detector_best.pt` SHA-256은 `5c666175a1ff3091cd262c88b3fd3868d5cc331d5832523f76e9b24bd29b9352`이며 제공된 `BUILD_MANIFEST.json`과 일치합니다. 이 모델은 `box`, `label_top`, `label_side` 검출기로, 파손 분류 가중치는 패키지에 없습니다.
+- Drive에는 기존 박스 사진 141장과 대응 영역 라벨 141개, 추가 촬영 1장, 생성 `dented` 50장, `wet` 50장이 있습니다. 박스와 운송장 영역 라벨은 파손 정답이 아닙니다. `wet`은 자동 파손 학습에서 제외합니다. 기존 검출기로는 추가 촬영 1장과 생성 `dented`의 23장을 검출하지 못했습니다.
+- `Gabriel8/cardboard-box-anomaly-detection`의 `bad` 사진을 직접 확인하니 다수가 조립 전 평평한 골판지였습니다. 파손 정답으로 사용하면 기준이 바뀌므로 기본 학습 경로에서 차단했습니다. 이 데이터의 원래 과제는 이상 탐지이며 비상업 라이선스입니다.
+- 공개 [PackageDamage 모델](https://huggingface.co/cvtechniques/PackageDamage)은 `Normal`/`Damaged` 박스를 직접 검출합니다. MIT 모델 카드이며, 원천 학습 자료의 권리는 별도로 확인해야 합니다. 제공된 기존 사진 141장, 생성 찌그러짐 50장, 추가 사진 1장을 시험한 결과 80% 점수 기준 정상 131장, 불량 47장, 재검토 14장이었습니다. 생성 자료와 원본 3개 실물 상자 중심의 제한된 확인이며 실물 파손에 대한 독립 정확도가 아닙니다. 추가 사진은 박스를 찾았지만 69.6%로 `REVIEW`입니다.
+- 별도 5 epoch 미세 학습 실험은 원본 정상 실물 상자 그룹 3개와 생성 파손 원본 그룹 14개를 분리해 진행했습니다. 보류된 정상 실물 상자 46장의 80% 이상 정상 판정이 공개 모델 44장 → 미세 학습 모델 42장으로 악화했고, 보류된 합성 파손 4장의 확정 불량은 둘 다 3장이었습니다. 추가 사진 역시 두 모델 모두 `REVIEW`이며 점수가 떨어졌습니다. 실물 파손 검증셋이 없으므로 새 모델을 배포에 채택하지 않았습니다. 비교 세부 사항은 `v4/reports/box_damage_trial_20261204.json`에 기록했습니다.
 
-## Training and comparison
-Create local reviewed CSV (image,class,group,source,split,confirmed,license), with paths relative to CSV. source=real/synthetic; group identifies a physical parcel or original image lineage. Add dataset prefix to each group, but use identical IDs for duplicates across sources. Use box_normal or box_defect. All validation and test groups must be real and disjoint. Use a genuinely new physical-box test set for public-only vs mixed comparisons, not previously inspected development test data. Existing 3 physical boxes are insufficient for robust evaluation. Review exact and perceptual duplicates and class balance. Shipping labels remain visible in local crops as requested; label position is not a condition class.
+## 현재 실행 경로
 
-Run:
-```bash
-python v4/train_binary_condition.py --manifest /path/to/public.csv --out /path/to/public_run --device mps
-python v4/train_binary_condition.py --manifest /path/to/mixed.csv --out /path/to/mixed_run --device mps
+```powershell
+python -m pip install -r requirements.txt huggingface_hub
+python v4/download_public_damage_model.py
+$env:PARCELVISION_PACKAGE_DAMAGE = 'C:\path\to\robot\v4\models\package_damage_public_best.pt'
+.\.venv\Scripts\python.exe v3\scripts\dashboard_server.py --port 8790 --autostart none
 ```
 
-Both runs use YOLOv8n-cls, seed 42 and default 50 epochs. Do not select thresholds using test outcomes. Use identical fresh external test images for both checkpoints. Report defect recall, normal specificity, precision, F1, accuracy, and coverage; also report group counts. No training, accuracy measurement or Windows device validation is claimed by this change. No original checkpoint overwritten. Existing Windows ZIP must be rebuilt after local verification.
+또는 `v4/build_box_condition_windows.py --out /path/to/ParcelVision_v4_box_condition_windows.zip`으로 생성한 별도 Windows 패키지에서 `setup_windows.bat`과 `start_windows.bat`을 실행합니다. `http://127.0.0.1:8790/`은 **실행한 컴퓨터**의 주소입니다. 사진을 업로드해 확인한 뒤 카메라를 시작하세요. 80% 미만은 `REVIEW`이며 로봇팔 자동 작동은 꺼져 있습니다. 이 공개 모델을 사용한 결과는 사용자 데이터를 추가 학습한 결과가 아닙니다.
 
-Compare the frozen checkpoints:
+## 추가 학습 조건
 
-```bash
-python v4/compare_binary_condition.py --public-manifest /path/to/public.csv --mixed-manifest /path/to/mixed.csv --test-manifest /path/to/fresh_real_test.csv --public-weights /path/to/public_run/runs/binary/weights/best.pt --mixed-weights /path/to/mixed_run/runs/binary/weights/best.pt --out /path/to/comparison.json --device mps
-```
-The manifests must correspond to the actual training runs; retain their hashes and checkpoint hashes locally. Test group/hash overlap with either training/validation set fails. A minimum of two real groups per class is a smoke-test gate, not evidence of generalization.
+`v4/prepare_local_box_review.py`로 기존 141장과 추가 사진, 생성 `dented`의 검토용 후보를 만듭니다. 검출 실패 사진은 출력에서 빠지므로 원본과 누락 목록을 확인하세요. 같은 실물 박스와 같은 생성 원본을 동일 그룹으로 묶고, 실제로 보이는 파손 여부를 사진마다 확인하세요. 생성 사진은 학습 전용입니다. 정상과 파손 **각각 독립 실물 박스**로 검증·시험 사진을 확보해야 새 체크포인트의 신뢰성을 평가할 수 있습니다. 지금 제공된 자료에는 실물 파손 박스 검증·시험 그룹이 없으므로 새 분류 가중치의 최종 학습·성능 보증을 완료했다고 표시할 수 없습니다.
 
-## Automated HF research run (new grouped split)
-The dataset card explicitly reports the original anomaly-detection split: train 1 good; test 166 good and 386 bad. A supervised binary classifier requires a new physical-box-disjoint partition of all source images; results are not comparable to the original benchmark. Download is approximately 2.04 GB according to the card. Source crop labels are physical-box labels, not necessarily visible defects in each view.
-
-From a local clone of this branch, using the existing ParcelVision virtual environment:
-```bash
-python -m pip install huggingface_hub
-python v4/run_box_experiment.py --detector /path/to/label_detector_best.pt --out /path/to/new_run --device mps --epochs 50 --accept-noncommercial
-```
-This prepares and trains a public-only binary classifier, evaluates the new held-out split at threshold 0.80, reports coverage and class metrics, stores the best checkpoint and a report with hashes. It does not overwrite any old weights. To include the local Drive data, first download the folder privately and run:
-```bash
-python v4/prepare_local_box_review.py --drive-dir /path/to/downloaded_drive_folder --out /path/to/local_review --detector /path/to/label_detector_best.pt --include-dented --existing-manifest /path/to/v2_original_manifest.csv
-```
-The existing manifest flag is optional. Without it, manually supply true physical parcel IDs (local_ prefix). The 2026-12-04 additional photo is prepared with detector cropping when present; synthetic `dented` candidates are included with source lineage groups. `wet` is excluded from automatic inclusion. Shipping labels remain visible in the saved crops; keep the local source photos and checkpoints out of the public repository. Review the private crops, fill class, license/usage authorization, and confirmed=yes only for valid photos. Then run the same experiment command with a NEW output folder and `--local-reviewed /path/to/local_review/local_review.csv`. The public and mixed checkpoints share the same HF train/val/test partition, with the local crops added only to mixed training. The common test is a new public holdout, not independent local field validation. For genuinely fresh local evaluation use compare_binary_condition.py with a reviewed local holdout manifest of different physical boxes. Do not use the old three-box development data as an independent field test.
-
-`v4/ParcelVision_V4_Colab_Train.ipynb` now contains the current binary-condition GPU workflow, Drive mount, reviewed local candidate preparation, and the Windows dashboard handoff. The older four-class condition notebook instructions no longer apply. The provided Drive folder and Git repository do not include the existing V4 detector or a trained condition checkpoint; set the real checkpoint path before running the notebook. `http://127.0.0.1:8790/` is the user's own machine and is reachable only after launching its dashboard server locally.
-
-To preview, point PARCELVISION_V4_DETECTOR to the existing detector and PARCELVISION_V4_CONDITION to the new public or mixed best.pt, then launch v3/scripts/dashboard_server.py. Keep the prior offline CLIP weights in the clone's v3/models for the low-confidence presence guard. Keep private images, checkpoints and source data local; verify dataset rights before sharing derived weights. No completed training is claimed by this commit.
+사람이 검토한 이진 분류 CSV 형식은 `image,class,group,source,split,confirmed,license`입니다. `v4/train_binary_condition.py`는 클래스마다 `train/val/test`에 독립 실물 그룹 2개 이상을 요구하고, 생성 자료를 `train`에만 허용합니다. 추가 실물 파손 사진이 확보되면 해당 경로로 새 모델을 학습하고 `v4/compare_binary_condition.py`로 동일한 미사용 실물 사진에 대해 기존 공개 모델 기반 결과와 비교하세요. 비공개 사진과 모델 가중치는 public GitHub에 커밋하지 않습니다.
