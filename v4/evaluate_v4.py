@@ -192,6 +192,8 @@ def main() -> None:
     ctrl_cam.stop()
 
     report = {
+        "evaluation_status": "DEVELOPMENT_SET_REUSED_FOR_FILTER_TUNING",
+        "evaluation_note": "Historical split is not a fresh final test. Use evaluate_fresh.py for untouched real captures.",
         "evaluated_at": time.strftime("%Y-%m-%dT%H:%M:%S"),
         "device": device,
         "v3_legacy_weights_intact": {
@@ -209,6 +211,7 @@ def main() -> None:
             "best_checkpoint_epoch": best_epoch,
             "early_stopping_patience": 15,
             "dataset_split_summary": audit_det,
+            "actual_prepared_images": {sp: len(list((ds_dir / "images" / sp).glob("*.jpg"))) for sp in ("train", "val", "test")},
             "heldout_test_detection_metrics": {
                 "overall": {
                     "precision": round(p_all, 4),
@@ -259,10 +262,13 @@ def main() -> None:
                 "stream_state": payload_vid["stream_state"],
                 "display_fps": payload_vid["metrics"].get("fps"),
                 "ai_judgment_fps": payload_vid["metrics"].get("analysis_fps"),
-                "mean_inference_latency_ms": round(float(np.mean(infer_times_ms)), 2) if infer_times_ms else payload_vid["metrics"].get("inference_ms"),
+                "mean_photo_inference_ms": round(float(np.mean(infer_times_ms)), 2) if infer_times_ms else None,
+                "benchmark_source": "75-frame video made from three photos of the same held-out physical box",
+                "end_to_end_conveyor_latency_ms": None,
                 "last_frame_inference_ms": payload_vid["metrics"].get("inference_ms"),
                 "detected_parcels": payload_vid["metrics"].get("parcel_count"),
                 "history_records_created": len(live_hist.get("records") or []),
+                "physical_identity_tracking_validated": False,
             },
             "live_macbook_camera_0": {
                 "stream_state": payload_cam["stream_state"],
@@ -271,12 +277,13 @@ def main() -> None:
                 "display_fps": payload_cam["metrics"].get("fps"),
                 "ai_judgment_fps": payload_cam["metrics"].get("analysis_fps"),
                 "inference_ms": payload_cam["metrics"].get("inference_ms"),
-                "false_positive_objects_in_room": len(payload_cam.get("objects") or []),
+                "false_positive_objects_in_last_sample": len(payload_cam.get("objects") or []),
+                "whole_session_false_positive_rate": None,
             },
         },
     }
 
-    out_path = PV / "v4" / "reports" / "v4_evaluation_report.json"
+    out_path = PV / "v4" / "reports" / "v4_development_recheck.json"
     out_path.parent.mkdir(parents=True, exist_ok=True)
     out_path.write_text(json.dumps(report, indent=2, ensure_ascii=False), encoding="utf-8")
     print(json.dumps(report, indent=2, ensure_ascii=False))
