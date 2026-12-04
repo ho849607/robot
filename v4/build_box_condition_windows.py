@@ -1,6 +1,7 @@
 """Build a local Windows preview ZIP with pinned public damage weights.
 
-Does not include photos, review records, or the old CLIP model.
+Includes the provided CLIP visual encoder and a compact reference bank, but no
+source photos or review records.
 """
 from __future__ import annotations
 
