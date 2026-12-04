@@ -258,18 +258,22 @@ class SupervisedInspector:
                 else:
                     reasons.insert(0, "운송장 검토 필요: 운송장 미검출 또는 가림/모호함")
 
-                status = combine(label_status, body_status)
+                # Experimental CLIP scores are advisory, never a final physical verdict.
+                final_body_status = "REVIEW" if appearance_source == "experimental_clip_fallback" else body_status
+                status = combine(label_status, final_body_status)
+                if appearance_source == "experimental_clip_fallback":
+                    reasons.append("CLIP 외관 추정은 참고용이며 최종 외관 확정에 사용하지 않음")
 
                 # Simultaneous recording of BOTH label non-compliance AND box damage!
                 defect_reasons: list[str] = []
-                if body_status == "DEFECT":
+                if final_body_status == "DEFECT":
                     defect_reasons.append(body_class)
                 if label_status == "NONCOMPLIANT":
                     defect_reasons.append("box_orientation")
 
                 if len(defect_reasons) >= 2:
                     condition_class = "+".join(defect_reasons)
-                elif body_status == "DEFECT":
+                elif final_body_status == "DEFECT":
                     condition_class = body_class
                 elif label_status == "NONCOMPLIANT":
                     condition_class = "box_orientation"
@@ -311,15 +315,18 @@ class SupervisedInspector:
                     },
                     "condition": status,
                     "condition_class": condition_class,
-                    "condition_verified": bool(self.body is not None and set(probs) == BODY_NAMES),
+                    # Loading weights and covering classes is not independent validation.
+                    "condition_verified": False,
+                    "appearance_final_condition": final_body_status,
+                    "appearance_advisory": appearance_source == "experimental_clip_fallback",
                     "appearance_source": appearance_source,
                     "robot_ready": False,
                     "label_status": label_status,
                     "orientation": orientation,
                     "appearance_condition": body_status,
                     "appearance_class": body_class,
-                    "normal_prob": n_prob if n_prob is not None else 0.0,
-                    "defect_prob": d_prob if d_prob is not None else 0.0,
+                    "normal_prob": n_prob,
+                    "defect_prob": d_prob,
                     "class_probs": probs,
                     "decision_reasons": reasons,
                     "defect_reasons": defect_reasons,

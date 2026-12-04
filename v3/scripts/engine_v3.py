@@ -464,7 +464,7 @@ class ParcelDetectorEngine:
         t0 = time.perf_counter()
         is_v4 = getattr(self, "supervised", None) is not None
         analyzer = self._ensure_condition_analyzer() if not is_v4 else None
-        objects, _ = self.infer_frame(bgr, conf=conf, wide_tiling=True, condition_mode="v4_hybrid" if is_v4 else "ai_clip")
+        objects, _ = self.infer_frame(bgr, conf=conf, wide_tiling=True, condition_mode="ai_clip")
         used_fallback = False
         presence_prob = 1.0 if objects else (analyzer.check_parcel_presence(bgr) if analyzer is not None else 0.0)
 
@@ -603,7 +603,7 @@ class ParcelDetectorEngine:
             cv2.line(vis, (cx, cy - arm), (cx, cy + arm), b_col, lw)
             cv2.circle(vis, (cx, cy), max(4, lw + 1), YELLOW, -1)
 
-            c_prob_txt = f" (N:{o['normal_prob']*100:.0f}%/D:{o['defect_prob']*100:.0f}%)" if "normal_prob" in o else ""
+            c_prob_txt = f" (N:{o['normal_prob']*100:.0f}%/D:{o['defect_prob']*100:.0f}%)" if o.get("normal_prob") is not None and o.get("defect_prob") is not None else ""
             t1 = f"#{o['object_id']} {o.get('condition_class', o['class'])} Conf:{o['confidence']:.2f} Center:({cx},{cy})px"
             t2 = f"STATUS: {o['condition']}{c_prob_txt} | robot_ready: false"
             if "label_status" in o:
@@ -661,7 +661,7 @@ class RealtimeStreamController:
         self.source_spec = "camera:0"
         self.conf = 0.25 if getattr(engine, "supervised", None) is not None else 0.15
         self.mirror_camera = True
-        self.condition_mode = "v4_hybrid" if getattr(engine, "supervised", None) is not None else "ai_clip"
+        self.condition_mode = "ai_clip"
         self.loop_video = True
         self.camera_status: dict[str, Any] = {
             "state": "IDLE",
@@ -895,6 +895,8 @@ class RealtimeStreamController:
                 "appearance_condition": obj.get("appearance_condition"),
                 "appearance_class": obj.get("appearance_class"),
                 "appearance_source": obj.get("appearance_source"),
+                "appearance_final_condition": obj.get("appearance_final_condition"),
+                "appearance_advisory": obj.get("appearance_advisory", False),
                 "decision_reasons": obj.get("decision_reasons", []),
                 "defect_reasons": obj.get("defect_reasons", []),
                 "image_b64": base64.b64encode(jpg).decode("ascii"),
@@ -1179,7 +1181,7 @@ class BoxReviewStore:
         self.items: list[dict[str, Any]] = []
         self._by_uid: dict[str, dict[str, Any]] = {}
         self._review_infer_lock = threading.Lock()
-        self.policy_version = ("v4-"+str(engine.model_status.get("sha256"))+"-"+str(engine.model_status.get("condition_weights_sha256"))) if engine is not None and getattr(engine,"supervised",None) is not None else "orientation-v2"
+        self.policy_version = ("v4-strict-v2-"+str(engine.model_status.get("sha256"))+"-"+str(engine.model_status.get("condition_weights_sha256"))) if engine is not None and getattr(engine,"supervised",None) is not None else "orientation-v2"
         self.ai_cache: dict[str, dict[str, Any]] = {}
         if BOX_AI_CACHE_JSON.is_file():
             try:
@@ -1204,10 +1206,12 @@ class BoxReviewStore:
             item["ai_defect_prob"] = ai.get("defect_prob", 0.0)
             item["ai_class_probs"] = ai.get("class_probs", {})
             item["ai_orientation"] = ai.get("orientation", "unknown")
-            for key in ("label_status", "label_regions", "appearance_condition", "appearance_class", "defect_reasons", "damage_regions", "analyzed_regions", "decision_reasons"):
+            for key in ("label_status", "label_regions", "appearance_condition", "appearance_class", "appearance_source", "appearance_final_condition", "appearance_advisory", "condition_verified", "defect_reasons", "damage_regions", "analyzed_regions", "decision_reasons"):
                 item[key] = ai.get(key)
             item["suggested_candidate"] = item["ai_class"]
-            if item["ai_condition"] == "ERROR":
+            if ai.get("label_status") and item["ai_condition"] != "ERROR":
+                item["candidate_reason"] = " / ".join(ai.get("decision_reasons") or ["외관 검토 필요"])
+            elif item["ai_condition"] == "ERROR":
                 item["candidate_reason"] = "AI 분석 오류: " + str(ai.get("condition_error") or "모델 또는 이미지 확인 필요")
             elif item["ai_condition"] == "DEFECT":
                 item["candidate_reason"] = (
@@ -1345,7 +1349,7 @@ class BoxReviewStore:
                 if bgr is None:
                     raise RuntimeError("IMAGE_READ_ERROR")
                 if getattr(self.engine, "supervised", None) is not None:
-                    found, _ = self.engine.supervised.inspect(bgr, condition_mode="v4_hybrid")
+                    found, _ = self.engine.supervised.inspect(bgr, condition_mode="ai_clip")
                     matches=[o for o in found if intersection_area(o["bbox"],meta["bbox_xyxy"])/max(1,box_area(o["bbox"])+box_area(meta["bbox_xyxy"])-intersection_area(o["bbox"],meta["bbox_xyxy"]))>=.5]
                     c_res=matches[0] if len(matches)==1 else {"condition":"REVIEW","condition_class":"REVIEW","decision_reasons":["No unique matching detected box"]}
                 else:
@@ -1362,7 +1366,7 @@ class BoxReviewStore:
                     "defect_prob": c_res.get("defect_prob", 0.0),
                     "class_probs": c_res.get("class_probs", {}),
                     "orientation": c_res.get("orientation", "unknown"),
-                    **{k: c_res[k] for k in ("label_status", "label_regions", "appearance_condition", "appearance_class", "defect_reasons", "damage_regions", "analyzed_regions", "decision_reasons", "condition_error") if k in c_res},
+                    **{k: c_res[k] for k in ("label_status", "label_regions", "appearance_condition", "appearance_class", "appearance_source", "appearance_final_condition", "appearance_advisory", "condition_verified", "defect_reasons", "damage_regions", "analyzed_regions", "decision_reasons", "condition_error") if k in c_res},
                     "policy_version": self.policy_version,
                     "inferred_at": datetime.now().isoformat(timespec="seconds"),
                     "device": str(self.engine.device) if self.engine is not None else "unknown",
@@ -1434,7 +1438,7 @@ class BoxReviewStore:
                 "defect_prob": d_prob,
                 "class_probs": c_probs,
                 "orientation": obj.get("orientation", "unknown") if res["objects"] else "unknown",
-                **({k: obj[k] for k in ("label_status", "label_regions", "appearance_condition", "appearance_class", "defect_reasons", "damage_regions", "analyzed_regions", "decision_reasons") if k in obj} if res["objects"] else {}),
+                **({k: obj[k] for k in ("label_status", "label_regions", "appearance_condition", "appearance_class", "appearance_source", "appearance_final_condition", "appearance_advisory", "condition_verified", "defect_reasons", "damage_regions", "analyzed_regions", "decision_reasons") if k in obj} if res["objects"] else {}),
                 "policy_version": self.policy_version,
                 "inferred_at": datetime.now().isoformat(timespec="seconds"),
                 "device": str(self.engine.device),
