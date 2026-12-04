@@ -56,6 +56,13 @@ if not exist ".venv\Scripts\python.exe" (
   pause
   exit /b 1
 )
+".venv\Scripts\python.exe" -c "import socket,sys; s=socket.socket(); sys.exit(s.connect_ex(('127.0.0.1',8790))==0)"
+if errorlevel 1 (
+  echo [ERROR] Port 8790 is already used. Close the previous ParcelVision server window and retry.
+  echo The old page will remain visible until the previous server stops.
+  pause
+  exit /b 1
+)
 set "PARCELVISION_PACKAGE_DAMAGE=%~dp0v4\models\package_damage_public_best.pt"
 ".venv\Scripts\python.exe" v3\scripts\dashboard_server.py --host 127.0.0.1 --port 8790 --autostart none --open-browser
 if errorlevel 1 pause
@@ -66,7 +73,7 @@ REQUIREMENTS = """torch>=2.2\ntorchvision>=0.17\nultralytics>=8.3,<8.4\nopencv-p
 README = """# ParcelVision V4 박스 파손 확인용 (Windows)
 
 1. ZIP을 모두 풀고 `setup_windows.bat`을 한 번 실행합니다. Python 3.11+와 인터넷 연결이 필요합니다.
-2. `start_windows.bat`을 실행하고 http://127.0.0.1:8790/ 에서 사진을 먼저 업로드하세요. 카메라는 대시보드에서 시작합니다.
+2. 이전 ParcelVision 서버 창을 닫은 뒤 `start_windows.bat`을 실행하고 http://127.0.0.1:8790/ 에서 사진을 먼저 업로드하세요. 카메라는 대시보드에서 시작합니다. 화면 상단에 **박스 파손 판별 활성**이 표시되는지 확인하세요.
 3. 정상 / 파손 / 재검토는 박스 외관 기준입니다. 운송장 위치와 상자 방향은 판정 기준이 아닙니다. 80% 미만 점수는 REVIEW입니다.
 
 `v4/models/label_detector_best.pt`는 기존 사용자 가중치이며 SHA-256으로 확인했습니다. `v4/models/package_damage_public_best.pt`는 cvtechniques/PackageDamage 공개 연구 모델(MIT)입니다. 이 패키지는 공개 모델을 제공 사진에 적용한 **시험용 버전**이며, 사용자 사진으로 재학습한 결과가 아닙니다. 생성 찌그러짐 사진과 기존 정상 사진의 제한된 점검만 수행했습니다. 실물 파손 박스의 독립 검증 전에는 자동 분류나 로봇팔 작동에 쓰지 마세요. 개인 사진은 이 ZIP에 포함하지 않았습니다.

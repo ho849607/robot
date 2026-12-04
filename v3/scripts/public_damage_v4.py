@@ -75,9 +75,10 @@ class PublicDamageInspector:
                 "condition_verified": False, "robot_ready": False,
                 # Detection-class confidence is not a calibrated binary probability.
                 "normal_prob": None, "defect_prob": None, "class_probs": {},
-                "decision_reasons": ["보수 모드: 최종 판정 보류" if condition_mode == "unverified_only"
-                                     else f"공개 모델 {label} 점수 {score*100:.1f}%: " +
-                                          ("경계 구간, 재검토" if hold else "외관 파손 기준의 임시 판정")],
+                "decision_reasons": ["보수 모드가 선택되어 자동 판정을 보류했습니다" if condition_mode == "unverified_only"
+                                     else f"판별 모델 {label} 점수 {score*100:.1f}%: " +
+                                          ("80% 기준 미달 — 보이는 모서리와 박스 면의 눌림·찢어짐을 확인하세요"
+                                           if hold else "외관 파손 기준 판정")],
                 "defect_reasons": ["box_defect"] if status == "DEFECT" else [],
                 "damage_regions": [], "analyzed_regions": [], "label_regions": [],
             })

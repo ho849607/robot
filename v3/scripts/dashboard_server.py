@@ -156,7 +156,7 @@ pre{background:#070b14;border:1px solid var(--border);border-radius:8px;padding:
           <div style="padding:8px 4px;line-height:1.55">
             • <b>macOS 카메라 권한</b>: <code>시스템 설정 &gt; 개인정보 보호 및 보안 &gt; 카메라</code>에서 실행 터미널/IDE 허용<br>
             • <b>Windows 카메라 권한</b>: <code>Windows 설정 &gt; 개인 정보 및 보안 &gt; 카메라</code>에서 <code>데스크톱 앱에서 카메라에 액세스하도록 허용</code> 켬<br>
-            • <b>색상 규칙</b>: 현재 객체 인식 전용 가중치(50 Epoch)만 로드되어 있으므로 객체 박스는 <b style="color:#60a5fa">파란색</b>, 상태 배지는 <b style="color:#facc15">노란색(UNVERIFIED)</b>으로만 표시됩니다. (초록/빨강은 향후 5클래스 정상·불량 모델 독립 검증 전까지 비활성)<br>
+            • <b>색상 규칙</b>: 파손 판별 모델 사용 시 <b style="color:#34d399">초록색은 정상</b>, <b style="color:#fca5a5">빨간색은 불량</b>, <b style="color:#fde68a">노란색은 모델 점수 80% 미만의 재검토</b>입니다.<br>
             • <b>거울 모드</b>: 화면만 좌우 반전되며 JSON과 로봇 연동 좌표는 원본 기준입니다.<br>
             • <b>로봇팔 안전 잠금</b>: 카메라 픽셀 좌표(<code>image_pixel</code>)와 로봇 좌표계(<code>robot_base_mm</code>)가 분리되어 있으며 캘리브레이션 전 <code>robot_ready: false</code>로 고정됩니다.
           </div>
@@ -218,7 +218,7 @@ pre{background:#070b14;border:1px solid var(--border);border-radius:8px;padding:
 
       <div style="display:flex;flex-direction:column;gap:16px">
         <div class="card">
-          <h2>판별 요약 및 5클래스 세부 확률</h2>
+          <h2>박스 정상·불량 판별 결과</h2>
           <div id="photoVerdictBanner" class="alert info">택배 사진을 업로드하면 정상/불량 판정 결과가 표시됩니다.</div>
           <div id="photoObjectsBox"></div>
         </div>
@@ -237,7 +237,7 @@ pre{background:#070b14;border:1px solid var(--border);border-radius:8px;padding:
         <div>
           <strong style="font-size:15px">📦 골판지 상자 AI 정상·불량 판별 및 데이터 검토 대시보드</strong>
           <div style="font-size:12px;color:var(--muted);margin-top:3px">
-            AI가 상자의 찌그러짐·찢어짐·젖음 등 외관만 분석합니다. 참고 추정은 육안 확인 후 직접 확정하세요.
+            업로드 판정은 파손 모델이 자동으로 수행합니다. 이 탭에서 사람 확인은 추가 학습용 사진의 정답을 확정할 때 사용합니다.
           </div>
         </div>
         <div style="display:flex;gap:8px;flex-wrap:wrap">
@@ -390,7 +390,10 @@ function renderStatus(d){
   const mt = d.metrics || {};
 
   const hm = document.getElementById('hdrModel');
-  if(ms.inspection_mode === 'V4_SUPERVISED'){
+  if(ms.inspection_mode === 'V4_PUBLIC_DAMAGE'){
+    hm.textContent = `모델: 박스 파손 판별 활성 (${ms.device || '-'})`;
+    hm.className = 'pill ' + (ms.state==='LOADED' ? 'ok' : 'err');
+  } else if(ms.inspection_mode === 'V4_SUPERVISED'){
     const mb = ms.supervised_condition_ready ? 'YOLO 박스 검출 + 외관 분류' : 'YOLO 박스 검출 + 참고 분석';
     hm.textContent = `모델: V4 ${ms.state} (${ms.device || '-'} · ${mb})`;
     hm.className = 'pill ' + (ms.state==='LOADED' ? 'ok' : 'err');
@@ -432,7 +435,10 @@ function renderStatus(d){
   document.getElementById('kpiConf').textContent = (mt.displaying_analyzed_frame ? (mt.max_confidence ?? 0) : 0).toFixed(2);
 
   const hcm = document.getElementById('hdrCondMode');
-  if(d.condition_mode === 'v4_hybrid'){
+  if(ms.inspection_mode === 'V4_PUBLIC_DAMAGE' && d.condition_mode !== 'unverified_only'){
+    hcm.textContent = '판별 모드: 외관 파손 모델 · 초록 정상 / 빨강 불량 / 노랑 경계';
+    hcm.className = 'pill ok';
+  } else if(d.condition_mode === 'v4_hybrid'){
     hcm.textContent = '판별 모드: V4 외관 참고 모드 (CLIP 미검증 · 최종 판정 보류)';
     hcm.className = 'pill warn';
   } else if(d.condition_mode === 'ai_clip'){
@@ -561,7 +567,8 @@ async function handlePhotoFiles(files){
     vb.style.borderColor = '#facc15';
     vb.style.background = 'rgba(250,204,21,.15)';
     vb.style.color = '#fef08a';
-    vb.innerHTML = `<b style="font-size:15px">⚠️ 육안 검토 필요 (REVIEW)</b> — 노란색 박스 (정상/불량 경계 구간)`;
+    const reasons = (d.objects || []).flatMap(o => o.decision_reasons || []);
+    vb.innerHTML = `<b style="font-size:15px">⚠️ 재검토 (REVIEW)</b> — ${reasons.length ? reasons.join(' / ') : '박스 파손 여부를 판정할 근거가 부족합니다.'}`;
   }
 
   const labelsKo = {
@@ -585,6 +592,9 @@ async function handlePhotoFiles(files){
       </div>`;
     }).join('');
     const defList = (o.defect_reasons && o.defect_reasons.length) ? o.defect_reasons.join(', ') : '없음';
+    const scoreLine = o.appearance_source === 'public_package_damage_detector'
+      ? `• 판별 모델: <b style="color:${o.appearance_class==='box_defect'?'#fca5a5':'#34d399'}">${o.appearance_class==='box_defect'?'불량':'정상'} · ${((o.confidence||0)*100).toFixed(1)}%</b> (80% 미만 재검토)<br>`
+      : `• 외관 점수: 정상 <b style="color:#34d399">${o.normal_prob==null?'미측정':(o.normal_prob*100).toFixed(1)+'%'}</b> / 불량 <b style="color:#fca5a5">${o.defect_prob==null?'미측정':(o.defect_prob*100).toFixed(1)+'%'}</b><br>`;
     return `<div style="background:var(--panel2);padding:12px;border-radius:10px;border:1px solid var(--border);margin-bottom:10px">
       <div style="display:flex;justify-content:space-between;margin-bottom:8px">
         <b>객체 #${o.object_id}: 최종 판정 <code>${o.condition}</code> (${o.condition_class || o.class})</b>
@@ -594,7 +604,7 @@ async function handlePhotoFiles(files){
           • 박스 외관 ${o.appearance_advisory?'참고 추정 (미검증)':'판정'}: <b style="color:#f8fafc">${appKo[o.appearance_condition] || '-'} (${o.appearance_class || '-'})</b>${o.appearance_advisory?' / 최종 확정 보류':''}<br>
         • 불량 유형: <b style="color:#fca5a5">${defList}</b> |
           탐지 신뢰도: 박스 <b>${((o.confidence||0)*100).toFixed(1)}%</b><br>
-        • 외관 점수: 정상 <b style="color:#34d399">${o.normal_prob==null?'미측정':(o.normal_prob*100).toFixed(1)+'%'}</b> / 불량 <b style="color:#fca5a5">${o.defect_prob==null?'미측정':(o.defect_prob*100).toFixed(1)+'%'}</b><br>
+        ${scoreLine}
         • 판정 근거: ${(o.decision_reasons || []).join(' / ')}
       </div>
       ${bars}
