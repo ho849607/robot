@@ -190,6 +190,8 @@ class ParcelConditionAnalyzer:
         self._lbox_emb: torch.Tensor | None = None
         self._lbag_keys: list[str] = []
         self._lbag_emb: torch.Tensor | None = None
+        self._v4box_keys: list[str] = []
+        self._v4box_emb: torch.Tensor | None = None
 
         self._mean = np.array([0.48145466, 0.4578275, 0.40821073], dtype=np.float32)
         self._std = np.array([0.26862954, 0.26130258, 0.27577711], dtype=np.float32)
@@ -222,6 +224,9 @@ class ParcelConditionAnalyzer:
                 self._lbag_keys = list(ckpt["local_bag_keys"])
                 self._lbag_emb = ckpt["local_bag_text_emb"].float().to(self.device)
                 self.has_local_heads = True
+            if "v4_box_keys" in ckpt and "v4_box_text_emb" in ckpt:
+                self._v4box_keys = list(ckpt["v4_box_keys"])
+                self._v4box_emb = ckpt["v4_box_text_emb"].float().to(self.device)
 
             self._mean = np.array(ckpt["mean"], dtype=np.float32)
             self._std = np.array(ckpt["std"], dtype=np.float32)
@@ -327,6 +332,22 @@ class ParcelConditionAnalyzer:
             "bag_normal_surface": x["class_probs"]["bag_normal"],
             "bag_normal_label_tape": 0.0,
             "bag_tear_damage": x["class_probs"]["bag_tear"],
+        } for x in g]
+
+    def score_v4_box_from_emb(self, emb: torch.Tensor) -> list[dict[str, float]]:
+        """V4 4-class box condition (box_normal, box_dent, box_tear, box_wet) experimental fallback."""
+        if emb.shape[0] == 0:
+            return []
+        if self._v4box_emb is not None:
+            with torch.no_grad():
+                rows = (100.0 * emb @ self._v4box_emb.T).softmax(dim=-1).cpu().tolist()
+            return [{k: round(float(v), 4) for k, v in zip(self._v4box_keys, r)} for r in rows]
+        g = self.score_global_from_emb(emb)
+        return [{
+            "box_normal": x["class_probs"]["box_normal"],
+            "box_dent": x["class_probs"]["box_dent"],
+            "box_tear": x["class_probs"]["box_tear"],
+            "box_wet": 0.0,
         } for x in g]
 
     def score_presence_from_emb(self, emb: torch.Tensor) -> list[float]:

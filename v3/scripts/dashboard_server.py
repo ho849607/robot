@@ -30,7 +30,7 @@ DASHBOARD_HTML = r"""<!doctype html>
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<title>ParcelVision AI V3 — 실시간 관제 대시보드 & 상자 라벨 검토</title>
+<title>ParcelVision AI V4 — 지도학습 이중 판정 실시간 관제 & 검사 이력 대시보드</title>
 <style>
 :root{
   --bg:#0b1120;--panel:#131c31;--panel2:#1b2742;--border:#2c3b5e;
@@ -108,10 +108,10 @@ pre{background:#070b14;border:1px solid var(--border);border-radius:8px;padding:
 <body>
 <header>
   <div class="brand">
-    <h1>ParcelVision AI V3</h1>
+    <h1>ParcelVision AI V4</h1>
     <span id="hdrModel" class="pill">모델 확인 중...</span>
     <span id="hdrCam" class="pill">카메라 대기</span>
-    <span id="hdrCondMode" class="pill ok">판별 모드: AI 정상·불량 실시간 분석</span>
+    <span id="hdrCondMode" class="pill ok">판별 모드: V4 이중 판정 실시간 분석</span>
   </div>
   <div class="tabs">
     <button id="tabBtnDash" class="tab-btn active" onclick="switchTab('dash')">📹 실시간 카메라 대시보드</button>
@@ -132,11 +132,12 @@ pre{background:#070b14;border:1px solid var(--border);border-radius:8px;padding:
         <div class="controls">
           <select id="selSource" style="min-width:240px"></select>
           <select id="selCondMode" onchange="sendCtrl('start')" title="정상·불량 판별 모드 선택">
-            <option value="ai_clip">🔍 AI 정상·불량 판별 (초록=정상 / 빨강=불량)</option>
-            <option value="unverified_only">🔒 보수 모드 (UNVERIFIED 고정)</option>
+            <option value="v4_hybrid">🔍 V4 이중 판정 (지도학습 운송장 + 외관 결합 · 초록/빨강/노랑)</option>
+            <option value="ai_clip">🛡️ 지도학습 단독 보수 모드 (미학습 외관 REVIEW 유지 / V3 호환)</option>
+            <option value="unverified_only">🔒 탐지 전용 보수 모드 (UNVERIFIED 고정)</option>
           </select>
           <label style="font-size:12px;color:var(--muted)">Conf
-            <input id="inpConf" type="number" step="0.05" min="0.10" max="0.90" value="0.15" style="width:64px">
+            <input id="inpConf" type="number" step="0.05" min="0.10" max="0.90" value="0.25" style="width:64px">
           </label>
           <label style="font-size:12px;color:var(--muted)"><input id="chkMirror" type="checkbox" checked onchange="sendCtrl('start')"> 좌우 반전 (거울 모드)</label>
           <button id="btnStart" class="btn start" onclick="sendCtrl('start')">▶ 시작</button>
@@ -177,7 +178,7 @@ pre{background:#070b14;border:1px solid var(--border);border-radius:8px;padding:
           </div>
           <table>
             <thead>
-              <tr><th>ID</th><th>클래스</th><th>Conf</th><th>카메라 중심 (X, Y) px</th><th>로봇 좌표 (mm)</th><th>상태</th></tr>
+              <tr><th>ID</th><th>최종 판정</th><th>운송장 판정</th><th>박스 외관 상태</th><th>모델 점수</th><th>중심 좌표 (px)</th></tr>
             </thead>
             <tbody id="detTbody">
               <tr><td colspan="6" style="color:var(--muted)">검출 대기 중</td></tr>
@@ -392,9 +393,15 @@ function renderStatus(d){
   const mt = d.metrics || {};
 
   const hm = document.getElementById('hdrModel');
-  const st2 = ms.stage2_clip_ready === false ? ` · Stage2 ERROR` : '';
-  hm.textContent = `모델: ${ms.state} (${ms.device || '-'}${st2})`;
-  hm.className = 'pill ' + ((ms.state==='LOADED' && ms.stage2_clip_ready!==false) ? 'ok' : 'err');
+  if(ms.inspection_mode === 'V4_SUPERVISED'){
+    const mb = ms.supervised_condition_ready ? 'ModelA+B' : 'ModelA(YOLOv8n)';
+    hm.textContent = `모델: V4 ${ms.state} (${ms.device || '-'} · ${mb})`;
+    hm.className = 'pill ' + (ms.state==='LOADED' ? 'ok' : 'err');
+  } else {
+    const st2 = ms.stage2_clip_ready === false ? ` · Stage2 ERROR` : '';
+    hm.textContent = `모델: ${ms.state} (${ms.device || '-'}${st2})`;
+    hm.className = 'pill ' + ((ms.state==='LOADED' && ms.stage2_clip_ready!==false) ? 'ok' : 'err');
+  }
 
   const hc = document.getElementById('hdrCam');
   const resTxt = cs.width ? ` ${cs.width}×${cs.height}` : '';
@@ -428,9 +435,14 @@ function renderStatus(d){
   document.getElementById('kpiConf').textContent = (mt.displaying_analyzed_frame ? (mt.max_confidence ?? 0) : 0).toFixed(2);
 
   const hcm = document.getElementById('hdrCondMode');
-  if(d.condition_mode === 'ai_clip'){
-    hcm.textContent = '판별 모드: AI 정상·불량 실시간 분석 (초록/빨강)';
+  if(d.condition_mode === 'v4_hybrid'){
+    hcm.textContent = '판별 모드: V4 이중 판정 (운송장 적합성 + 박스 외관 · 초록/빨강/노랑)';
     hcm.className = 'pill ok';
+  } else if(d.condition_mode === 'ai_clip'){
+    hcm.textContent = ms.inspection_mode === 'V4_SUPERVISED'
+      ? '판별 모드: V4 지도학습 보수 모드 (미학습 외관 REVIEW 유지)'
+      : '판별 모드: AI 정상·불량 실시간 분석 (초록/빨강)';
+    hcm.className = 'pill warn';
   } else {
     hcm.textContent = '판별 모드: UNVERIFIED 보수 모드 (파랑/노랑)';
     hcm.className = 'pill warn';
@@ -439,7 +451,7 @@ function renderStatus(d){
   const tb = document.getElementById('detTbody');
   if(mt.displaying_analyzed_frame && d.objects && d.objects.length){
     const conditions = [...new Set(d.objects.map(o => o.condition))];
-    const names = {NORMAL:'정상', DEFECT:'불량 의심', REVIEW:'검토 필요', UNVERIFIED:'미검증', ERROR:'오류'};
+    const names = {NORMAL:'정상', DEFECT:'불량', REVIEW:'검토 필요', UNVERIFIED:'미검증', ERROR:'오류'};
     analysisStatus.textContent = conditions.map(c => names[c] || c).join(' / ') + ' · ' + analysisStatus.textContent;
     analysisStatus.style.color = conditions.includes('DEFECT') ? '#fca5a5' : conditions.every(c => c==='NORMAL') ? '#6ee7b7' : '#facc15';
   }else{
@@ -448,17 +460,23 @@ function renderStatus(d){
   if(!mt.displaying_analyzed_frame || !d.objects || !d.objects.length){
     tb.innerHTML = '<tr><td colspan="6" style="color:var(--muted)">' + (noParcel ? '검출된 택배 없음' : '최신 판정 대기 중') + '</td></tr>';
   } else {
+    const lblMap = {COMPLIANT:'✅ 적합 (윗면)', NONCOMPLIANT:'🚨 부적합 (옆면)', REVIEW:'⚠️ 검토 필요'};
+    const appMap = {NORMAL:'✅ 정상', DEFECT:'🚨 불량', REVIEW:'⚠️ 검토 필요'};
+    const clsKo = {box_normal:'정상', box_dent:'찌그러짐', box_tear:'찢어짐', box_wet:'젖음', UNVERIFIED:'미검증'};
     tb.innerHTML = d.objects.map(o => {
       const bcls = o.condition==='NORMAL' ? 'b-done' : (o.condition==='DEFECT' ? 'b-def' : 'b-rev');
-      const probTxt = o.normal_prob!==undefined ? ` <small>(정상 ${(o.normal_prob*100).toFixed(0)}% / 불량 ${(o.defect_prob*100).toFixed(0)}%)</small>` : '';
+      const defTags = (o.defect_reasons && o.defect_reasons.length) ? `<br><small style="color:#fca5a5">불량유형: ${o.defect_reasons.join(', ')}</small>` : '';
+      const lTxt = o.label_status ? (lblMap[o.label_status] || o.label_status) : (o.orientation || '-');
+      const aTxt = o.appearance_condition ? `${appMap[o.appearance_condition] || o.appearance_condition} (${clsKo[o.appearance_class] || o.appearance_class || '-'})` : '-';
+      const scTxt = `박스 ${(o.confidence*100).toFixed(0)}%` + (o.label_confidence ? ` · 라벨 ${(o.label_confidence*100).toFixed(0)}%` : '') + (o.normal_prob!==undefined ? `<br><small>정상 ${(o.normal_prob*100).toFixed(0)}% / 불량 ${(o.defect_prob*100).toFixed(0)}%</small>` : '');
       return `
       <tr>
         <td><b>#${o.object_id}</b></td>
-        <td><b>${o.condition_class || o.class}</b></td>
-        <td>${o.confidence.toFixed(3)}</td>
-        <td><b>(${o.center_x.toFixed(1)}, ${o.center_y.toFixed(1)}) px</b></td>
-        <td style="color:var(--muted)">uncalibrated (robot_ready: false)</td>
-        <td><span class="badge-sm ${bcls}">${o.condition}</span>${probTxt}<small> ${o.label_status ? '운송장 '+({COMPLIANT:'적합',NONCOMPLIANT:'부적합',REVIEW:'검토 필요'}[o.label_status]||o.label_status)+' / 박스 '+({NORMAL:'정상',DEFECT:'불량',REVIEW:'검토 필요'}[o.appearance_condition]||'미확인')+' '+(o.appearance_class||'') : (o.defect_reasons || []).join(' / ')}</small></td>
+        <td><span class="badge-sm ${bcls}">${o.condition}</span>${defTags}</td>
+        <td><b>${lTxt}</b></td>
+        <td><b>${aTxt}</b></td>
+        <td>${scTxt}</td>
+        <td><b>(${o.center_x.toFixed(1)}, ${o.center_y.toFixed(1)})</b><br><small style="color:var(--muted)">robot_ready: false</small></td>
       </tr>`;
     }).join('');
   }
@@ -553,15 +571,18 @@ async function handlePhotoFiles(files){
   }
 
   const labelsKo = {
-    bag_normal: '정상 비닐 (bag_normal)',
-    bag_tear: '불량: 비닐 찢어짐 (bag_tear)',
     box_normal: '정상 상자 (box_normal)',
     box_dent: '불량: 상자 찌그러짐 (box_dent)',
-    box_tear: '불량: 상자 찢어짐 (box_tear)'
+    box_tear: '불량: 상자 찢어짐 (box_tear)',
+    box_wet: '불량: 상자 젖음 (box_wet)',
+    bag_normal: '정상 비닐 (bag_normal)',
+    bag_tear: '불량: 비닐 찢어짐 (bag_tear)'
   };
+  const lblKo = {COMPLIANT:'적합 (윗면 부착)', NONCOMPLIANT:'부적합 (옆면 부착 위반)', REVIEW:'검토 필요 (미검출/가림)'};
+  const appKo = {NORMAL:'정상', DEFECT:'불량', REVIEW:'검토 필요'};
   document.getElementById('photoObjectsBox').innerHTML = d.objects.map(o => {
     const cp = o.class_probs || {};
-    const bars = Object.keys(labelsKo).map(k => {
+    const bars = Object.keys(labelsKo).filter(k => cp[k] !== undefined).map(k => {
       const pct = ((cp[k] || 0) * 100).toFixed(1);
       const col = k.endsWith('normal') ? '#10b981' : '#ef4444';
       return `<div class="prob-row">
@@ -570,16 +591,19 @@ async function handlePhotoFiles(files){
         <b style="width:46px;text-align:right">${pct}%</b>
       </div>`;
     }).join('');
+    const defList = (o.defect_reasons && o.defect_reasons.length) ? o.defect_reasons.join(', ') : '없음';
     return `<div style="background:var(--panel2);padding:12px;border-radius:10px;border:1px solid var(--border);margin-bottom:10px">
       <div style="display:flex;justify-content:space-between;margin-bottom:8px">
-        <b>객체 #${o.object_id}: <code>${o.condition_class || o.class}</code> (${o.condition})</b>
+        <b>객체 #${o.object_id}: 최종 판정 <code>${o.condition}</code> (${o.condition_class || o.class})</b>
         <span>중심: <b>(${o.center_x}, ${o.center_y}) px</b></span>
       </div>
-      <div style="font-size:12px;color:var(--muted);margin-bottom:8px">
-        정상 외관 점수: <b style="color:#34d399">${((o.normal_prob||0)*100).toFixed(1)}%</b> |
-        파손 외관 점수: <b style="color:#fca5a5">${((o.defect_prob||0)*100).toFixed(1)}%</b> |
-        운송장 위치: <b>${o.orientation || '확인 불가'}</b><br>
-        판정 근거: ${(o.decision_reasons || []).join(' / ')}
+      <div style="font-size:12px;color:var(--muted);margin-bottom:8px;line-height:1.6">
+        • 운송장 판정: <b style="color:#f8fafc">${lblKo[o.label_status] || o.orientation || '확인 불가'}</b> |
+          박스 외관 판정: <b style="color:#f8fafc">${appKo[o.appearance_condition] || '-'} (${o.appearance_class || '-'})</b><br>
+        • 불량 유형: <b style="color:#fca5a5">${defList}</b> |
+          탐지 신뢰도: 박스 <b>${((o.confidence||0)*100).toFixed(1)}%</b>${o.label_confidence ? ` · 운송장 <b>${(o.label_confidence*100).toFixed(1)}%</b>` : ''}<br>
+        • 외관 점수: 정상 <b style="color:#34d399">${((o.normal_prob||0)*100).toFixed(1)}%</b> / 불량 <b style="color:#fca5a5">${((o.defect_prob||0)*100).toFixed(1)}%</b><br>
+        • 판정 근거: ${(o.decision_reasons || []).join(' / ')}
       </div>
       ${bars}
     </div>`;
@@ -646,14 +670,23 @@ function renderLiveReview(){
   img.src='data:image/jpeg;base64,'+rec.image_b64;
   img.alt='선택한 검사에서 실제 분석한 택배 사진';
   img.style.cssText='width:100%;max-height:48vh;object-fit:contain;background:#050811;border-radius:8px';
-  const meta=document.createElement('p');
+  const meta=document.createElement('div');
+  meta.style.cssText='margin-top:10px;padding:12px;background:var(--panel2);border:1px solid var(--border);border-radius:8px;font-size:13px;line-height:1.7';
   const score=v=>v==null?'—':(v*100).toFixed(1)+'%';
-  const compliance={COMPLIANT:'적합',NONCOMPLIANT:'부적합',REVIEW:'검토 필요'};
+  const compliance={COMPLIANT:'적합 (윗면 부착)',NONCOMPLIANT:'부적합 (옆면 부착 위반)',REVIEW:'검토 필요 (미검출/가림)'};
   const appearance={NORMAL:'정상',DEFECT:'불량',REVIEW:'검토 필요'};
-  meta.textContent='촬영 '+rec.timestamp.replace('T',' ')+' · 운송장 '+(compliance[rec.label_status]||rec.orientation)+' · 박스 '+(appearance[rec.appearance_condition]||'미확인')+' '+(rec.appearance_class||'')+' · 외관 정상 점수 '+score(rec.normal_prob)+' / 불량 점수 '+score(rec.defect_prob);
-  const reasons=document.createElement('p');
-  reasons.textContent='판정 근거: '+((rec.decision_reasons||[]).join(' / ')||'상세 근거 없음');
-  detail.append(heading,img,meta,reasons);
+  const defectTypes=(rec.defect_reasons&&rec.defect_reasons.length)?rec.defect_reasons.join(', '):'없음';
+  const detScore=rec.detector_confidence!=null?`박스 ${(rec.detector_confidence*100).toFixed(1)}%`:'—';
+  const lblScore=rec.label_confidence?` / 운송장 ${(rec.label_confidence*100).toFixed(1)}%`:'';
+  meta.innerHTML=
+    `• <b>검사 ID</b>: 검사 ${String(rec.id).padStart(3,'0')} &nbsp;|&nbsp; <b>검사 시간</b>: ${rec.timestamp.replace('T',' ')}<br>`+
+    `• <b>최종 판정</b>: <b style="color:${liveConditionColor(rec.condition)}">${liveConditionName(rec.condition)} (${rec.condition})</b><br>`+
+    `• <b>운송장 적합 여부</b>: <b>${compliance[rec.label_status]||rec.orientation||'검토 필요'}</b><br>`+
+    `• <b>박스 외관 상태</b>: <b>${appearance[rec.appearance_condition]||'검토 필요'} (${rec.appearance_class||'UNVERIFIED'})</b><br>`+
+    `• <b>불량 유형</b>: <b style="color:#fca5a5">${defectTypes}</b><br>`+
+    `• <b>모델 점수</b>: 탐지(${detScore}${lblScore}) · 외관 정상 ${score(rec.normal_prob)} / 불량 ${score(rec.defect_prob)}<br>`+
+    `• <b>판정 근거</b>: ${(rec.decision_reasons||[]).join(' / ')||'상세 근거 없음'}`;
+  detail.append(heading,img,meta);
 }
 
 async function clearLiveReview(){

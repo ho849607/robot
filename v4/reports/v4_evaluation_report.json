@@ -1,0 +1,197 @@
+{
+  "evaluated_at": "2026-12-04T16:39:53",
+  "device": "mps",
+  "v3_legacy_weights_intact": {
+    "path": "v2/models/parcel_detector_experimental_best.pt",
+    "exists": true,
+    "sha256_matches_baseline": true
+  },
+  "model_a_label_detector": {
+    "architecture": "YOLOv8n (nc=3: box, label_top, label_side)",
+    "weights_path": "v4/models/label_detector_best.pt",
+    "weights_size_mb": 6.19,
+    "weights_sha256": "5c666175a1ff3091cd262c88b3fd3868d5cc331d5832523f76e9b24bd29b9352",
+    "configured_epochs": 50,
+    "actual_epochs_executed": 50,
+    "best_checkpoint_epoch": 45,
+    "early_stopping_patience": 15,
+    "dataset_split_summary": {
+      "task": "det",
+      "images": {
+        "val": 59,
+        "train": 119,
+        "test": 63
+      },
+      "classes": {
+        "val": {
+          "0": 43,
+          "1": 13,
+          "2": 6
+        },
+        "train": {
+          "0": 52,
+          "1": 12,
+          "2": 14
+        },
+        "test": {
+          "0": 46,
+          "1": 9,
+          "2": 15
+        }
+      },
+      "groups": {
+        "train": [
+          "real_bag_src01",
+          "real_bag_src02",
+          "real_bag_src03",
+          "real_bag_src04",
+          "real_bag_src05",
+          "real_bag_src06",
+          "real_bag_src07",
+          "real_bag_src08",
+          "real_bag_src09",
+          "real_bag_src10",
+          "real_bag_src11",
+          "real_bag_src12",
+          "real_bag_src13",
+          "real_bag_src14",
+          "real_bag_src15",
+          "real_bag_src16",
+          "real_bag_src17",
+          "real_bag_src22",
+          "real_box_002"
+        ],
+        "val": [
+          "real_bag_src18",
+          "real_bag_src19",
+          "real_bag_src23",
+          "real_bag_src24",
+          "real_box_001"
+        ],
+        "test": [
+          "real_bag_src20",
+          "real_bag_src21",
+          "real_bag_src25",
+          "real_bag_src26",
+          "real_box_003"
+        ]
+      },
+      "positive_box_images": {
+        "val": 43,
+        "train": 52,
+        "test": 46
+      },
+      "negative_bag_images": {
+        "train": 67,
+        "val": 16,
+        "test": 17
+      },
+      "negative_background_patches": {
+        "val": 6,
+        "train": 16,
+        "test": 6
+      }
+    },
+    "heldout_test_detection_metrics": {
+      "overall": {
+        "precision": 0.9488,
+        "recall": 0.9476,
+        "f1_score": 0.9482,
+        "mAP50": 0.9912,
+        "mAP50_95": 0.6305
+      },
+      "per_class": {
+        "box": {
+          "precision": 0.9781,
+          "recall": 0.9722,
+          "f1_score": 0.9752,
+          "mAP50": 0.9983,
+          "mAP50_95": 0.8019
+        },
+        "label_top": {
+          "precision": 1.0,
+          "recall": 0.8704,
+          "f1_score": 0.9307,
+          "mAP50": 0.9881,
+          "mAP50_95": 0.4161
+        },
+        "label_side": {
+          "precision": 0.8682,
+          "recall": 1.0,
+          "f1_score": 0.9295,
+          "mAP50": 0.9872,
+          "mAP50_95": 0.6737
+        }
+      }
+    },
+    "heldout_label_compliance_evaluation": {
+      "test_physical_group": "real_box_003 (46 images, 0 overlap with train/val)",
+      "confusion_matrix": {
+        "COMPLIANT": {
+          "COMPLIANT": 7,
+          "NONCOMPLIANT": 0,
+          "REVIEW": 2,
+          "MISSED_BOX": 0
+        },
+        "NONCOMPLIANT": {
+          "COMPLIANT": 0,
+          "NONCOMPLIANT": 14,
+          "REVIEW": 1,
+          "MISSED_BOX": 0
+        },
+        "REVIEW": {
+          "COMPLIANT": 0,
+          "NONCOMPLIANT": 0,
+          "REVIEW": 21,
+          "MISSED_BOX": 1
+        }
+      },
+      "compliant_box_false_defect_rate": 0.0,
+      "side_label_defect_miss_rate": 0.0667,
+      "label_compliance_exact_match_rate": 0.913
+    },
+    "non_parcel_and_bag_false_positive_audit": {
+      "heldout_plastic_bag_test_images": 17,
+      "heldout_plastic_bag_false_positives": 0,
+      "heldout_plastic_bag_fp_rate": 0.0,
+      "background_hand_desk_test_images": 10,
+      "background_hand_desk_false_positives": 0,
+      "background_hand_desk_fp_rate": 0.0
+    }
+  },
+  "model_b_condition_classifier": {
+    "target_architecture": "YOLOv8n-cls (box_normal, box_dent, box_tear, box_wet)",
+    "target_weights_path": "v4/models/condition_classifier_best.pt",
+    "status": "HOLD_INSUFFICIENT_REAL_GROUND_TRUTH",
+    "folder_visual_verification": {
+      "wet_50": "50/50 visually match water-soaked cardboard boxes, but 50/50 are generative/augmented (gen_* / _aug*, 21 lineages) -> train-only, 0 real val/test images",
+      "dented_50": "50/50 visually match dented/crushed cardboard boxes (including 32 _r*c* tile crops of gen_10/gen_14), 50/50 are generative/augmented (14 lineages) -> train-only, 0 real val/test images",
+      "box_tear": "0 images present in dataset",
+      "box_normal_real_141": "141 real photos across 3 boxes remain REVIEW (unconfirmed folds/corner compression/seam openings); using unconfirmed photos or CLIP predictions as ground-truth labels is prohibited",
+      "bag_front_50_back_50": "100/100 real bag_normal across 26 src* groups, 0 bag_tear defect images"
+    },
+    "condition_accuracy": null,
+    "confusion_matrix": null,
+    "note": "검증용 실제 촬영 불량(dented/wet/tear) 및 확정 정상 라벨이 확보되기 전까지 임의 정답 생성이나 합성 이미지 테스트셋 평가를 수행하지 않고 정직하게 보류함."
+  },
+  "realtime_performance_with_parcel_present": {
+    "parcel_present_stream": {
+      "stream_state": "RUNNING",
+      "display_fps": 22.65,
+      "ai_judgment_fps": 22.18,
+      "mean_inference_latency_ms": 22.08,
+      "last_frame_inference_ms": 40.79,
+      "detected_parcels": 1,
+      "history_records_created": 3
+    },
+    "live_macbook_camera_0": {
+      "stream_state": "RUNNING",
+      "camera_state": "CONNECTED",
+      "resolution": "1920x1080",
+      "display_fps": 16.53,
+      "ai_judgment_fps": 17.53,
+      "inference_ms": 24.26,
+      "false_positive_objects_in_room": 0
+    }
+  }
+}

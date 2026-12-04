@@ -101,6 +101,26 @@ LOCAL_BAG_PROMPTS = {
     ],
 }
 
+# V4 Box 4-Class Experimental Fallback Prompts (box_normal, box_dent, box_tear, box_wet)
+V4_BOX_PROMPTS = {
+    "box_normal": [
+        "a photo of a clean dry intact undamaged rectangular brown cardboard shipping box",
+        "a normal dry closed corrugated cardboard box with straight edges and flat clean sides",
+    ],
+    "box_dent": [
+        "a photo of a crushed dented caved-in deformed cardboard shipping box",
+        "a damaged cardboard box with crushed corners or collapsed buckled dented side",
+    ],
+    "box_tear": [
+        "a photo of a torn ripped punctured broken open cardboard shipping box with a hole",
+        "a severely ripped shredded cardboard box with torn jagged cardboard flaps and dark hole",
+    ],
+    "box_wet": [
+        "a photo of a wet water-soaked stained soggy damp dark-spotted cardboard shipping box",
+        "a water-damaged brown cardboard box with dark wet moisture stains and soaked walls",
+    ],
+}
+
 
 def encode_group(model, tokenizer, group: dict[str, list[str]]) -> tuple[list[str], torch.Tensor]:
     keys = list(group.keys())
@@ -128,11 +148,12 @@ def main():
     pres_keys, pres_emb = encode_group(model, tokenizer, PRESENCE_PROMPTS)
     lbox_keys, lbox_emb = encode_group(model, tokenizer, LOCAL_BOX_PROMPTS)
     lbag_keys, lbag_emb = encode_group(model, tokenizer, LOCAL_BAG_PROMPTS)
+    v4box_keys, v4box_emb = encode_group(model, tokenizer, V4_BOX_PROMPTS)
 
     visual_fp16 = {k: v.detach().cpu().half() for k, v in model.visual.state_dict().items()}
     payload = {
         "arch": "ViT-B-32-quickgelu-visual",
-        "schema_version": "v3.1-global-and-local",
+        "schema_version": "v4.0-global-local-wet",
         "image_size": 224,
         "mean": [0.48145466, 0.4578275, 0.40821073],
         "std": [0.26862954, 0.26130258, 0.27577711],
@@ -144,6 +165,8 @@ def main():
         "local_box_text_emb": lbox_emb,
         "local_bag_keys": lbag_keys,
         "local_bag_text_emb": lbag_emb,
+        "v4_box_keys": v4box_keys,
+        "v4_box_text_emb": v4box_emb,
         "visual_state_dict_fp16": visual_fp16,
     }
     torch.save(payload, OUT_PT)

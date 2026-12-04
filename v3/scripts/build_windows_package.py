@@ -246,10 +246,18 @@ def build_zip() -> dict:
 
         shutil.copy2(stage1_pt, pkg_dir / "v2" / "models" / stage1_pt.name)
         shutil.copy2(stage2_pt, pkg_dir / "v3" / "models" / stage2_pt.name)
+        v4_det_pt = ROOT / "v4" / "models" / "label_detector_best.pt"
+        v4_cond_pt = ROOT / "v4" / "models" / "condition_classifier_best.pt"
+        if v4_det_pt.is_file():
+            (pkg_dir / "v4" / "models").mkdir(parents=True, exist_ok=True)
+            shutil.copy2(v4_det_pt, pkg_dir / "v4" / "models" / v4_det_pt.name)
+        if v4_cond_pt.is_file():
+            (pkg_dir / "v4" / "models").mkdir(parents=True, exist_ok=True)
+            shutil.copy2(v4_cond_pt, pkg_dir / "v4" / "models" / v4_cond_pt.name)
         (pkg_dir / "v3" / "config").mkdir(parents=True)
         shutil.copy2(V3_DIR / "config" / "judgment_policy.yaml", pkg_dir / "v3" / "config" / "judgment_policy.yaml")
         for sname in ("engine_v3.py", "condition_analyzer.py", "local_damage_analyzer.py",
-                      "box_orientation.py", "tracker_v31.py", "dashboard_server.py"):
+                      "box_orientation.py", "supervised_v4.py", "tracker_v31.py", "dashboard_server.py"):
             shutil.copy2(V3_DIR / "scripts" / sname, pkg_dir / "v3" / "scripts" / sname)
 
         (pkg_dir / "requirements.txt").write_text(REQUIREMENTS_DIST, encoding="utf-8")

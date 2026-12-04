@@ -1,0 +1,128 @@
+"""Unit tests for ParcelVision V4 independent dual-judgment and history integration."""
+from __future__ import annotations
+
+import os
+from pathlib import Path
+import sys
+import unittest
+from unittest.mock import patch
+
+import numpy as np
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from supervised_v4 import SupervisedInspector, combine, label_verdict, overlap_fraction
+from engine_v3 import ParcelDetectorEngine, RealtimeStreamController
+
+
+class _FakeBox:
+    def __init__(self, xyxy, cls_id, conf):
+        import torch
+        self.xyxy = torch.tensor([xyxy], dtype=torch.float32)
+        self.cls = torch.tensor([cls_id], dtype=torch.float32)
+        self.conf = torch.tensor([conf], dtype=torch.float32)
+
+
+class _FakeDetPred:
+    def __init__(self, boxes):
+        self.boxes = boxes
+
+
+class _FakeProbs:
+    def __init__(self, vec):
+        import torch
+        self.data = torch.tensor(vec, dtype=torch.float32)
+
+
+class _FakeClsPred:
+    def __init__(self, names, vec):
+        self.names = names
+        self.probs = _FakeProbs(vec)
+
+
+class SupervisedV4Tests(unittest.TestCase):
+    def test_independent_dual_verdict_truth_table(self):
+        self.assertEqual(combine("COMPLIANT", "NORMAL"), "NORMAL")
+        self.assertEqual(combine("COMPLIANT", "DEFECT"), "DEFECT")
+        self.assertEqual(combine("NONCOMPLIANT", "NORMAL"), "DEFECT")
+        self.assertEqual(combine("NONCOMPLIANT", "DEFECT"), "DEFECT")
+        self.assertEqual(combine("COMPLIANT", "REVIEW"), "REVIEW")
+        self.assertEqual(combine("REVIEW", "NORMAL"), "REVIEW")
+        self.assertEqual(combine("REVIEW", "REVIEW"), "REVIEW")
+        self.assertEqual(combine("REVIEW", "DEFECT"), "DEFECT")
+        self.assertEqual(combine("NONCOMPLIANT", "REVIEW"), "DEFECT")
+
+    def test_label_verdict_rules(self):
+        self.assertEqual(label_verdict(["label_top"]), ("COMPLIANT", "top_label"))
+        self.assertEqual(label_verdict(["label_side"]), ("NONCOMPLIANT", "side_label"))
+        self.assertEqual(label_verdict([]), ("REVIEW", "unknown"))
+        self.assertEqual(label_verdict(["label_top", "label_side"]), ("REVIEW", "unknown"))
+
+    def test_simultaneous_side_label_and_box_damage_recorded(self):
+        insp = SupervisedInspector.__new__(SupervisedInspector)
+        import threading
+        insp.lock = threading.Lock()
+        insp.device = "cpu"
+        insp.experimental_analyzer = None
+
+        class FakeDet:
+            names = {0: "box", 1: "label_top", 2: "label_side"}
+            def predict(self, *args, **kwargs):
+                return [_FakeDetPred([
+                    _FakeBox([50, 50, 450, 450], 0, 0.94),
+                    _FakeBox([120, 200, 320, 400], 2, 0.89),
+                ])]
+
+        class FakeBody:
+            names = {0: "box_normal", 1: "box_dent", 2: "box_tear", 3: "box_wet"}
+            def predict(self, crops, **kwargs):
+                return [_FakeClsPred(self.names, [0.03, 0.88, 0.04, 0.05]) for _ in crops]
+
+        insp.detector = FakeDet()
+        insp.body = FakeBody()
+
+        frame = np.full((500, 500, 3), 160, dtype=np.uint8)
+        objs, _ = insp.inspect(frame, conf=0.30, condition_mode="ai_clip")
+        self.assertEqual(len(objs), 1)
+        o = objs[0]
+        self.assertEqual(o["condition"], "DEFECT")
+        self.assertEqual(o["label_status"], "NONCOMPLIANT")
+        self.assertEqual(o["appearance_condition"], "DEFECT")
+        self.assertEqual(o["appearance_class"], "box_dent")
+        self.assertIn("box_dent", o["defect_reasons"])
+        self.assertIn("box_orientation", o["defect_reasons"])
+        self.assertEqual(o["damage_regions"], [])
+        self.assertFalse(o["robot_ready"])
+
+    def test_withheld_normal_when_tear_class_missing(self):
+        insp = SupervisedInspector.__new__(SupervisedInspector)
+        import threading
+        insp.lock = threading.Lock()
+        insp.device = "cpu"
+        insp.experimental_analyzer = None
+
+        class FakeDet:
+            names = {0: "box", 1: "label_top", 2: "label_side"}
+            def predict(self, *args, **kwargs):
+                return [_FakeDetPred([
+                    _FakeBox([50, 50, 450, 450], 0, 0.95),
+                    _FakeBox([120, 80, 320, 200], 1, 0.92),
+                ])]
+
+        class PartialBody:
+            # Missing box_tear -> cannot claim full verified NORMAL
+            names = {0: "box_normal", 1: "box_dent", 2: "box_wet"}
+            def predict(self, crops, **kwargs):
+                return [_FakeClsPred(self.names, [0.95, 0.03, 0.02]) for _ in crops]
+
+        insp.detector = FakeDet()
+        insp.body = PartialBody()
+
+        frame = np.full((500, 500, 3), 160, dtype=np.uint8)
+        objs, _ = insp.inspect(frame, conf=0.30, condition_mode="ai_clip")
+        self.assertEqual(objs[0]["label_status"], "COMPLIANT")
+        self.assertEqual(objs[0]["appearance_condition"], "REVIEW")
+        self.assertEqual(objs[0]["condition"], "REVIEW")
+
+
+if __name__ == "__main__":
+    unittest.main()

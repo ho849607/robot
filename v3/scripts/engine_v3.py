@@ -39,6 +39,8 @@ import numpy as np  # noqa: E402
 
 EXPECTED_BEST_SHA256 = "4971236351611cecee116c152fe6fb70a04f50bacf35d6c0385102d7c7df0a6c"
 DEFAULT_WEIGHTS = V2_DIR / "models" / "parcel_detector_experimental_best.pt"
+DEFAULT_V4_DETECTOR = ROOT / "v4" / "models" / "label_detector_best.pt"
+DEFAULT_V4_CONDITION = ROOT / "v4" / "models" / "condition_classifier_best.pt"
 CONDITION_VERIFIED_JSON = V2_DIR / "models" / "condition_model_verified.json"
 
 STATE_DIR = V3_DIR / "state"
@@ -145,7 +147,9 @@ def intersection_area(a: list[float], b: list[float]) -> float:
 
 
 class ParcelDetectorEngine:
-    """기존 50 Epoch 가중치를 단일 인스턴스로 관리하고 스레드 안전 추론을 제공."""
+    """기존 V3 가중치 보존 및 V4 지도학습 가중치(label_detector_best.pt / condition_classifier_best.pt) 자동/선택 연동 엔진."""
+
+    supervised = None
 
     def __init__(self, weights: Path = DEFAULT_WEIGHTS, device: str | None = None):
         self.weights = weights
@@ -165,16 +169,45 @@ class ParcelDetectorEngine:
             "stage2_clip_ready": False,
             "error": None,
         }
-        det_v4 = os.environ.get("PARCELVISION_V4_DETECTOR")
+        env_det = os.environ.get("PARCELVISION_V4_DETECTOR")
+        if env_det and env_det.strip().lower() in ("0", "none", "false", "legacy"):
+            det_v4 = None
+        elif env_det:
+            det_v4 = env_det
+        elif weights == DEFAULT_WEIGHTS and DEFAULT_V4_DETECTOR.is_file():
+            det_v4 = str(DEFAULT_V4_DETECTOR)
+        else:
+            det_v4 = None
+
         if det_v4:
             from supervised_v4 import SupervisedInspector
-            cond_v4 = os.environ.get("PARCELVISION_V4_CONDITION")
-            self.supervised = SupervisedInspector(det_v4, cond_v4, self.device)
+            env_cond = os.environ.get("PARCELVISION_V4_CONDITION")
+            if env_cond and env_cond.strip().lower() in ("0", "none", "false"):
+                cond_v4 = None
+            elif env_cond:
+                cond_v4 = env_cond
+            elif DEFAULT_V4_CONDITION.is_file():
+                cond_v4 = str(DEFAULT_V4_CONDITION)
+            else:
+                cond_v4 = None
+            aux_analyzer = self._ensure_condition_analyzer()
+            self.supervised = SupervisedInspector(det_v4, cond_v4, self.device, experimental_analyzer=aux_analyzer)
             self.model = self.supervised.detector
-            self.model_status.update(state="LOADED", weights_path=det_v4, weights_name=Path(det_v4).name,
-                sha256=sha256_file(Path(det_v4)), classes=self.model.names, inspection_mode="V4_SUPERVISED",
-                condition_weights_sha256=sha256_file(Path(cond_v4)) if cond_v4 else None,
-                stage2_clip_ready=False, supervised_condition_ready=bool(cond_v4))
+            self.model_status.update(
+                state="LOADED",
+                weights_path=str(det_v4),
+                weights_name=Path(det_v4).name,
+                sha256=sha256_file(Path(det_v4)),
+                v3_legacy_weights_preserved=DEFAULT_WEIGHTS.is_file(),
+                v3_legacy_sha256_matches=(sha256_file(DEFAULT_WEIGHTS) == EXPECTED_BEST_SHA256) if DEFAULT_WEIGHTS.is_file() else False,
+                classes=self.model.names,
+                inspection_mode="V4_SUPERVISED",
+                condition_weights_path=str(cond_v4) if cond_v4 else None,
+                condition_weights_sha256=sha256_file(Path(cond_v4)) if (cond_v4 and Path(cond_v4).is_file()) else None,
+                stage2_clip_ready=bool(aux_analyzer and aux_analyzer.available),
+                supervised_condition_ready=bool(self.supervised.body is not None),
+                error=None,
+            )
         else:
             self._load()
 
@@ -266,8 +299,8 @@ class ParcelDetectorEngine:
 
     def infer_frame(self, frame: np.ndarray, conf: float = 0.25, imgsz: int = 640,
                     wide_tiling: bool = True, condition_mode: str = "unverified_only", fast_live: bool = False, retry_center: bool = False) -> tuple[list[dict], float]:
-        if self.supervised is not None:
-            return self.supervised.inspect(frame, conf=conf)
+        if getattr(self, "supervised", None) is not None:
+            return self.supervised.inspect(frame, conf=conf, condition_mode=condition_mode)
         if self.model is None:
             raise RuntimeError(self.model_status.get("error") or "MODEL_NOT_LOADED")
         h, w = frame.shape[:2]
@@ -298,16 +331,11 @@ class ParcelDetectorEngine:
 
             merged = self._merge_boxes_nms(cands)
         else:
-            pad_side = max(w, h)
-            sq = np.full((pad_side, pad_side, 3), 114, dtype=np.uint8)
-            sq[:h, :w] = frame
-            sq_in = cv2.resize(sq, (imgsz, imgsz), interpolation=cv2.INTER_AREA)
             with self._infer_lock:
-                res = self.model.predict(sq_in, conf=conf, imgsz=imgsz, device=self.device, verbose=False)[0]
-            sc = pad_side / float(imgsz)
+                res = self.model.predict(frame, conf=conf, imgsz=imgsz, device=self.device, verbose=False)[0]
             merged = [
-                ([min(float(w), float(b.xyxy[0][0]) * sc), min(float(h), float(b.xyxy[0][1]) * sc),
-                  min(float(w), float(b.xyxy[0][2]) * sc), min(float(h), float(b.xyxy[0][3]) * sc)],
+                ([max(0.0, float(b.xyxy[0][0])), max(0.0, float(b.xyxy[0][1])),
+                  min(float(w), float(b.xyxy[0][2])), min(float(h), float(b.xyxy[0][3]))],
                  str(res.names[int(b.cls)]), float(b.conf))
                 for b in res.boxes
             ]
@@ -434,8 +462,9 @@ class ParcelDetectorEngine:
         h, w = bgr.shape[:2]
 
         t0 = time.perf_counter()
-        analyzer = self._ensure_condition_analyzer() if self.supervised is None else None
-        objects, _ = self.infer_frame(bgr, conf=conf, wide_tiling=True, condition_mode="ai_clip")
+        is_v4 = getattr(self, "supervised", None) is not None
+        analyzer = self._ensure_condition_analyzer() if not is_v4 else None
+        objects, _ = self.infer_frame(bgr, conf=conf, wide_tiling=True, condition_mode="v4_hybrid" if is_v4 else "ai_clip")
         used_fallback = False
         presence_prob = 1.0 if objects else (analyzer.check_parcel_presence(bgr) if analyzer is not None else 0.0)
 
@@ -630,9 +659,9 @@ class RealtimeStreamController:
         self._analysis_regions = []
         self.state = "STOPPED"  # STOPPED | RUNNING | PAUSED | ERROR
         self.source_spec = "camera:0"
-        self.conf = 0.15
+        self.conf = 0.25 if getattr(engine, "supervised", None) is not None else 0.15
         self.mirror_camera = True
-        self.condition_mode = "ai_clip"  # "ai_clip" (실시간 정상/불량 AI 판별) | "unverified_only" (보수 모드)
+        self.condition_mode = "v4_hybrid" if getattr(engine, "supervised", None) is not None else "ai_clip"
         self.loop_video = True
         self.camera_status: dict[str, Any] = {
             "state": "IDLE",
@@ -730,7 +759,7 @@ class RealtimeStreamController:
                 self.conf = max(0.05, min(0.95, float(conf)))
             if mirror_camera is not None:
                 self.mirror_camera = bool(mirror_camera)
-            if condition_mode in ("ai_clip", "unverified_only"):
+            if condition_mode in ("v4_hybrid", "ai_clip", "unverified_only"):
                 self.condition_mode = condition_mode
             event = threading.Event()
             self._stop_evt = event
@@ -831,7 +860,7 @@ class RealtimeStreamController:
                 self._live_review_pending[oid] = (identity, sig, 1)
                 continue
             self._live_review_pending[oid] = (identity, sig, pending[2] + 1)
-            if old and (now - old[2] < 1.0 or (old[0] == identity and float(cv2.absdiff(sig, old[1]).mean()) < 9.0)):
+            if old and (now - old[2] < 1.2 or (old[0] == identity and float(cv2.absdiff(sig, old[1]).mean()) < 16.0)):
                 continue
             # Crop to parcel and draw only on the exact inspected pixels.
             for reg in obj.get("analyzed_regions") or []:
@@ -842,6 +871,11 @@ class RealtimeStreamController:
             for reg in obj.get("damage_regions") or []:
                 a, b, c, d = (int(round(v)) for v in reg["bbox"])
                 cv2.rectangle(crop, (a-x1, b-y1), (c-x1, d-y1), RED, 3)
+            for reg in obj.get("label_regions") or []:
+                a, b, c, d = (int(round(v)) for v in reg["bbox"])
+                lcol = GREEN if reg.get("label") == "label_top" else RED
+                cv2.rectangle(crop, (max(0, a-x1), max(0, b-y1)), (min(crop.shape[1], c-x1), min(crop.shape[0], d-y1)), lcol, 3)
+                cv2.putText(crop, str(reg.get("label", "label")), (max(2, a-x1), max(16, b-y1-4)), cv2.FONT_HERSHEY_SIMPLEX, 0.52, lcol, 2, cv2.LINE_AA)
             jpg = self._preview_jpeg(crop)
             if not jpg:
                 continue
@@ -852,16 +886,19 @@ class RealtimeStreamController:
                 "source": self.source_spec,
                 "condition": obj["condition"],
                 "condition_class": obj.get("condition_class", obj.get("class", "parcel")),
+                "detector_confidence": obj.get("confidence"),
+                "label_confidence": obj.get("label_confidence"),
                 "normal_prob": obj.get("normal_prob"),
                 "defect_prob": obj.get("defect_prob"),
                 "orientation": obj.get("orientation", "unknown"),
                 "label_status": obj.get("label_status"),
                 "appearance_condition": obj.get("appearance_condition"),
                 "appearance_class": obj.get("appearance_class"),
+                "appearance_source": obj.get("appearance_source"),
                 "decision_reasons": obj.get("decision_reasons", []),
                 "defect_reasons": obj.get("defect_reasons", []),
                 "image_b64": base64.b64encode(jpg).decode("ascii"),
-                "condition_verified": False,
+                "condition_verified": bool(obj.get("condition_verified", False)),
             })
             del self._live_review[12:]
             self._live_review_signatures[oid] = (identity, sig, now)
@@ -963,7 +1000,7 @@ class RealtimeStreamController:
                             err = f"{type(exc).__name__}: {exc}"
                             jpg = make_placeholder_jpeg("ANALYSIS ERROR", err, is_error=True)
                         records = []
-                        if not err and spec.startswith("camera:"):
+                        if not err:
                             try:
                                 records = self._collect_live_review(frame, objects)
                             except Exception:
@@ -1307,8 +1344,8 @@ class BoxReviewStore:
                 bgr = imread_safe(img_p)
                 if bgr is None:
                     raise RuntimeError("IMAGE_READ_ERROR")
-                if self.engine.supervised is not None:
-                    found,_ = self.engine.supervised.inspect(bgr)
+                if getattr(self.engine, "supervised", None) is not None:
+                    found, _ = self.engine.supervised.inspect(bgr, condition_mode="v4_hybrid")
                     matches=[o for o in found if intersection_area(o["bbox"],meta["bbox_xyxy"])/max(1,box_area(o["bbox"])+box_area(meta["bbox_xyxy"])-intersection_area(o["bbox"],meta["bbox_xyxy"]))>=.5]
                     c_res=matches[0] if len(matches)==1 else {"condition":"REVIEW","condition_class":"REVIEW","decision_reasons":["No unique matching detected box"]}
                 else:
