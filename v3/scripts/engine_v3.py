@@ -50,9 +50,9 @@ BOX_AI_CACHE_JSON = STATE_DIR / "box_ai_predictions.json"
 UPLOADED_BOXES_DIR = STATE_DIR / "uploaded_boxes"
 
 FIVE_CLASSES = ["bag_normal", "bag_tear", "box_normal", "box_dent", "box_tear"]
-REVIEW_CLASSES = FIVE_CLASSES + ["box_orientation"]
+REVIEW_CLASSES = FIVE_CLASSES + ["box_orientation", "box_wet"]
 NORMAL_CLASSES = {"bag_normal", "box_normal"}
-DEFECT_CLASSES = {"bag_tear", "box_dent", "box_tear", "box_orientation"}
+DEFECT_CLASSES = {"bag_tear", "box_dent", "box_tear", "box_wet", "box_orientation"}
 
 BLUE = (255, 0, 0)
 YELLOW = (0, 255, 255)
@@ -153,6 +153,7 @@ class ParcelDetectorEngine:
         self._infer_lock = threading.Lock()
         self.model = None
         self.condition_analyzer = None
+        self.supervised = None
         self.model_status: dict[str, Any] = {
             "state": "UNLOADED",
             "weights_path": str(weights),
@@ -164,7 +165,18 @@ class ParcelDetectorEngine:
             "stage2_clip_ready": False,
             "error": None,
         }
-        self._load()
+        det_v4 = os.environ.get("PARCELVISION_V4_DETECTOR")
+        if det_v4:
+            from supervised_v4 import SupervisedInspector
+            cond_v4 = os.environ.get("PARCELVISION_V4_CONDITION")
+            self.supervised = SupervisedInspector(det_v4, cond_v4, self.device)
+            self.model = self.supervised.detector
+            self.model_status.update(state="LOADED", weights_path=det_v4, weights_name=Path(det_v4).name,
+                sha256=sha256_file(Path(det_v4)), classes=self.model.names, inspection_mode="V4_SUPERVISED",
+                condition_weights_sha256=sha256_file(Path(cond_v4)) if cond_v4 else None,
+                stage2_clip_ready=False, supervised_condition_ready=bool(cond_v4))
+        else:
+            self._load()
 
     def _ensure_condition_analyzer(self):
         if self.condition_analyzer is None:
@@ -254,6 +266,8 @@ class ParcelDetectorEngine:
 
     def infer_frame(self, frame: np.ndarray, conf: float = 0.25, imgsz: int = 640,
                     wide_tiling: bool = True, condition_mode: str = "unverified_only", fast_live: bool = False, retry_center: bool = False) -> tuple[list[dict], float]:
+        if self.supervised is not None:
+            return self.supervised.inspect(frame, conf=conf)
         if self.model is None:
             raise RuntimeError(self.model_status.get("error") or "MODEL_NOT_LOADED")
         h, w = frame.shape[:2]
@@ -420,16 +434,16 @@ class ParcelDetectorEngine:
         h, w = bgr.shape[:2]
 
         t0 = time.perf_counter()
-        analyzer = self._ensure_condition_analyzer()
+        analyzer = self._ensure_condition_analyzer() if self.supervised is None else None
         objects, _ = self.infer_frame(bgr, conf=conf, wide_tiling=True, condition_mode="ai_clip")
         used_fallback = False
-        presence_prob = 1.0 if objects else analyzer.check_parcel_presence(bgr)
+        presence_prob = 1.0 if objects else (analyzer.check_parcel_presence(bgr) if analyzer is not None else 0.0)
 
         # 1단계 YOLO 박스가 없을 때:
         #   - 2단계 모델 로드 실패 상태면 ERROR 반환 (절대 정상 처리 안 함)
         #   - 실제 근접 택배가 존재하는 경우(presence_prob >= 0.72)에만 전경 폴백 박스 생성
         #   - 택배가 없는 빈 배경(presence_prob < 0.72)이면 억지 박스를 만들지 않고 NO_PARCEL_DETECTED(REVIEW) 반환
-        if not objects:
+        if not objects and analyzer is not None:
             if not analyzer.available:
                 total_ms = round((time.perf_counter() - t0) * 1000.0, 2)
                 vis_err = self.render_frame(bgr, [], 0.0, total_ms, f"ERROR:{filename}", stream_state="ERROR")
@@ -550,6 +564,11 @@ class ParcelDetectorEngine:
                 ax, ay, bx, by = (int(round(v)) for v in reg["bbox"])
                 cv2.rectangle(vis, (ax, ay), (bx, by), RED, lw)
                 cv2.putText(vis, str(reg.get("label", "SUSPECTED DAMAGE")), (max(0, ax), max(12, ay - 4)), font, 0.42 * s, RED, 1, cv2.LINE_AA)
+            for reg in o.get("label_regions") or []:
+                ax, ay, bx, by = map(lambda v:int(round(v)),reg["bbox"])
+                color = GREEN if reg["label"] == "label_top" else RED
+                cv2.rectangle(vis,(ax,ay),(bx,by),color,lw)
+                cv2.putText(vis,reg["label"],(ax,max(12,ay-4)),font,.5*s,color,2,cv2.LINE_AA)
             arm = max(12, int(16 * s))
             cv2.line(vis, (cx - arm, cy), (cx + arm, cy), b_col, lw)
             cv2.line(vis, (cx, cy - arm), (cx, cy + arm), b_col, lw)
@@ -558,6 +577,8 @@ class ParcelDetectorEngine:
             c_prob_txt = f" (N:{o['normal_prob']*100:.0f}%/D:{o['defect_prob']*100:.0f}%)" if "normal_prob" in o else ""
             t1 = f"#{o['object_id']} {o.get('condition_class', o['class'])} Conf:{o['confidence']:.2f} Center:({cx},{cy})px"
             t2 = f"STATUS: {o['condition']}{c_prob_txt} | robot_ready: false"
+            if "label_status" in o:
+                t2 = f"LABEL:{o['label_status']} BOX:{o['appearance_class']} / {o['appearance_condition']}"
             (w1, h1), _ = cv2.getTextSize(t1, font, 0.56 * s, 2)
             (w2, h2), _ = cv2.getTextSize(t2, font, 0.52 * s, 2)
             ty = y1 - 10 if y1 - (h1 + h2 + 28) > bar_h + 6 else max(bar_h + h1 + 10, y1 + h1 + 12)
@@ -774,7 +795,7 @@ class RealtimeStreamController:
             out = dict(obj)
             out["bbox"] = flip_box(obj["bbox"])
             out["center_x"] = w - obj["center_x"]
-            for key in ("damage_regions", "analyzed_regions", "uncertain_regions"):
+            for key in ("damage_regions", "analyzed_regions", "uncertain_regions", "label_regions"):
                 out[key] = [{**reg, "bbox": flip_box(reg["bbox"])} for reg in obj.get(key) or []]
             display.append(out)
         return cv2.flip(frame, 1), display
@@ -834,6 +855,9 @@ class RealtimeStreamController:
                 "normal_prob": obj.get("normal_prob"),
                 "defect_prob": obj.get("defect_prob"),
                 "orientation": obj.get("orientation", "unknown"),
+                "label_status": obj.get("label_status"),
+                "appearance_condition": obj.get("appearance_condition"),
+                "appearance_class": obj.get("appearance_class"),
                 "decision_reasons": obj.get("decision_reasons", []),
                 "defect_reasons": obj.get("defect_reasons", []),
                 "image_b64": base64.b64encode(jpg).decode("ascii"),
@@ -1118,13 +1142,14 @@ class BoxReviewStore:
         self.items: list[dict[str, Any]] = []
         self._by_uid: dict[str, dict[str, Any]] = {}
         self._review_infer_lock = threading.Lock()
+        self.policy_version = ("v4-"+str(engine.model_status.get("sha256"))+"-"+str(engine.model_status.get("condition_weights_sha256"))) if engine is not None and getattr(engine,"supervised",None) is not None else "orientation-v2"
         self.ai_cache: dict[str, dict[str, Any]] = {}
         if BOX_AI_CACHE_JSON.is_file():
             try:
                 self.ai_cache = json.loads(BOX_AI_CACHE_JSON.read_text(encoding="utf-8"))
                 # Old cache has no pose result and must never yield NORMAL.
                 self.ai_cache = {uid: result for uid, result in self.ai_cache.items()
-                                 if result.get("policy_version") == "orientation-v2"}
+                                 if result.get("policy_version") == self.policy_version}
             except Exception:
                 self.ai_cache = {}
         self._load()
@@ -1142,7 +1167,7 @@ class BoxReviewStore:
             item["ai_defect_prob"] = ai.get("defect_prob", 0.0)
             item["ai_class_probs"] = ai.get("class_probs", {})
             item["ai_orientation"] = ai.get("orientation", "unknown")
-            for key in ("appearance_condition", "appearance_class", "defect_reasons", "damage_regions", "analyzed_regions", "decision_reasons"):
+            for key in ("label_status", "label_regions", "appearance_condition", "appearance_class", "defect_reasons", "damage_regions", "analyzed_regions", "decision_reasons"):
                 item[key] = ai.get(key)
             item["suggested_candidate"] = item["ai_class"]
             if item["ai_condition"] == "ERROR":
@@ -1271,8 +1296,8 @@ class BoxReviewStore:
             try:
                 if self.engine is None:
                     raise RuntimeError("Engine not attached")
-                analyzer = self.engine._ensure_condition_analyzer()
-                if not analyzer.available:
+                analyzer = self.engine._ensure_condition_analyzer() if self.engine.supervised is None else None
+                if analyzer is not None and not analyzer.available:
                     raise RuntimeError(analyzer.error or "MODEL_UNAVAILABLE")
                 if meta.get("custom_upload"):
                     img_p = UPLOADED_BOXES_DIR / f"{uid}.jpg"
@@ -1282,8 +1307,13 @@ class BoxReviewStore:
                 bgr = imread_safe(img_p)
                 if bgr is None:
                     raise RuntimeError("IMAGE_READ_ERROR")
-                from local_damage_analyzer import evaluate_parcels_three_stage
-                c_res = evaluate_parcels_three_stage(bgr, [{"bbox": meta["bbox_xyxy"], "class": "parcel"}], analyzer)[0]
+                if self.engine.supervised is not None:
+                    found,_ = self.engine.supervised.inspect(bgr)
+                    matches=[o for o in found if intersection_area(o["bbox"],meta["bbox_xyxy"])/max(1,box_area(o["bbox"])+box_area(meta["bbox_xyxy"])-intersection_area(o["bbox"],meta["bbox_xyxy"]))>=.5]
+                    c_res=matches[0] if len(matches)==1 else {"condition":"REVIEW","condition_class":"REVIEW","decision_reasons":["No unique matching detected box"]}
+                else:
+                    from local_damage_analyzer import evaluate_parcels_three_stage
+                    c_res = evaluate_parcels_three_stage(bgr, [{"bbox": meta["bbox_xyxy"], "class": "parcel"}], analyzer)[0]
             except Exception as exc:
                 c_res = {"condition": "ERROR", "condition_class": "REVIEW",
                          "condition_error": f"{type(exc).__name__}: {exc}"}
@@ -1295,8 +1325,8 @@ class BoxReviewStore:
                     "defect_prob": c_res.get("defect_prob", 0.0),
                     "class_probs": c_res.get("class_probs", {}),
                     "orientation": c_res.get("orientation", "unknown"),
-                    **{k: c_res[k] for k in ("appearance_condition", "appearance_class", "defect_reasons", "damage_regions", "analyzed_regions", "decision_reasons", "condition_error") if k in c_res},
-                    "policy_version": "orientation-v2",
+                    **{k: c_res[k] for k in ("label_status", "label_regions", "appearance_condition", "appearance_class", "defect_reasons", "damage_regions", "analyzed_regions", "decision_reasons", "condition_error") if k in c_res},
+                    "policy_version": self.policy_version,
                     "inferred_at": datetime.now().isoformat(timespec="seconds"),
                     "device": str(self.engine.device) if self.engine is not None else "unknown",
                 }
@@ -1367,8 +1397,8 @@ class BoxReviewStore:
                 "defect_prob": d_prob,
                 "class_probs": c_probs,
                 "orientation": obj.get("orientation", "unknown") if res["objects"] else "unknown",
-                **({k: obj[k] for k in ("appearance_condition", "appearance_class", "defect_reasons", "damage_regions", "analyzed_regions", "decision_reasons") if k in obj} if res["objects"] else {}),
-                "policy_version": "orientation-v2",
+                **({k: obj[k] for k in ("label_status", "label_regions", "appearance_condition", "appearance_class", "defect_reasons", "damage_regions", "analyzed_regions", "decision_reasons") if k in obj} if res["objects"] else {}),
+                "policy_version": self.policy_version,
                 "inferred_at": datetime.now().isoformat(timespec="seconds"),
                 "device": str(self.engine.device),
             }
