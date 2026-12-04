@@ -63,7 +63,7 @@ def init_manifest(root, dest, existing):
             g=("synthetic_"+fname+"_"+m.group(1)) if synthetic and m else ""
             if fname==FOLDERS[0]: g=physical.get(stem(p.name),"")
             rows.append(dict(image=str(p.relative_to(root)),group=g,split="train" if synthetic else "",
-                 source="synthetic" if synthetic else "real_unverified",
+                 source="synthetic" if synthetic else ("real" if fname==FOLDERS[0] and g else "real_unverified"),
                  condition={"wet":"box_wet","dented":"box_dent"}.get(fname,""),confirmed="no"))
     if dest.exists(): raise FileExistsError(f"Will not overwrite: {dest}")
     write_rows(dest,rows)
@@ -177,6 +177,7 @@ def prepare(root, manifest_path, out, task):
     report={"task":task,"images":dict(Counter(r["split"] for _,r in entries)),"classes":{k:dict(v) for k,v in cls.items()},"groups":{sp:sorted({r["group"] for _,r in entries if r["split"]==sp}) for sp in SPLITS}}
     (out/"audit.json").write_text(json.dumps(report,indent=2,ensure_ascii=False),encoding="utf-8")
     write_rows(out/"split_manifest.csv",[r for _,r in entries])
+    write_rows(out/"resolved_manifest.csv",list(manifest.values()))
     print(json.dumps(report,indent=2,ensure_ascii=False))
 def train(data, task, output, device, epochs):
     from ultralytics import YOLO
