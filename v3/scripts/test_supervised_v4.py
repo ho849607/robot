@@ -236,6 +236,35 @@ class SupervisedV4Tests(unittest.TestCase):
             self.assertEqual(obj["condition"], "REVIEW")
             self.assertIsNone(obj["normal_prob"])
 
+    def test_box_only_binary_classifier(self):
+        import threading
+        insp = SupervisedInspector.__new__(SupervisedInspector)
+        insp.lock = threading.Lock()
+        insp.device = "cpu"
+        insp.appearance_only = True
+        insp.experimental_analyzer = None
+        class FakeDet:
+            def predict(self, *args, **kwargs):
+                return [_FakeDetPred([_FakeBox([50,50,450,450],0,.95)])]
+        class FakeBody:
+            names = {0:"box_defect",1:"box_normal"}
+            def __init__(self, vec):
+                self.vec = vec
+            def predict(self, crops, **kwargs):
+                return [_FakeClsPred(self.names, self.vec) for _ in crops]
+        insp.detector = FakeDet()
+        frame = np.zeros((500,500,3), dtype=np.uint8)
+        for vec,status,cls in (([.05,.95],"NORMAL","box_normal"),
+                               ([.95,.05],"DEFECT","box_defect"),
+                               ([.51,.49],"REVIEW","REVIEW")):
+            insp.body = FakeBody(vec)
+            obj = insp.inspect(frame)[0][0]
+            self.assertEqual(obj["condition"], status)
+            self.assertEqual(obj["condition_class"], cls)
+            self.assertFalse(obj["condition_verified"])
+            self.assertFalse(obj["robot_ready"])
+            self.assertEqual(obj["damage_regions"], [])
+
     def test_box_only_clip_estimate_is_not_a_final_verdict(self):
         import threading
         insp = SupervisedInspector.__new__(SupervisedInspector)
