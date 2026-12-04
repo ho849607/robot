@@ -458,7 +458,7 @@ function renderStatus(d){
     tb.innerHTML = '<tr><td colspan="5" style="color:var(--muted)">' + (noParcel ? '검출된 택배 없음' : '최신 판정 대기 중') + '</td></tr>';
   } else {
     const appMap = {NORMAL:'✅ 정상', DEFECT:'🚨 불량', REVIEW:'⚠️ 검토 필요'};
-    const clsKo = {box_normal:'정상', box_dent:'찌그러짐', box_tear:'찢어짐', box_wet:'젖음', UNVERIFIED:'미검증'};
+    const clsKo = {box_normal:'정상', box_dent:'찌그러짐', box_tear:'찢어짐', box_wet:'젖음', box_defect:'불량 (유형 미분류)', UNVERIFIED:'미검증'};
     tb.innerHTML = d.objects.map(o => {
       const bcls = o.condition==='NORMAL' ? 'b-done' : (o.condition==='DEFECT' ? 'b-def' : 'b-rev');
       const defTags = (o.defect_reasons && o.defect_reasons.length) ? `<br><small style="color:#fca5a5">불량유형: ${o.defect_reasons.join(', ')}</small>` : '';
@@ -569,6 +569,7 @@ async function handlePhotoFiles(files){
     box_dent: '불량: 상자 찌그러짐 (box_dent)',
     box_tear: '불량: 상자 찢어짐 (box_tear)',
     box_wet: '불량: 상자 젖음 (box_wet)',
+    box_defect: '불량 (세부 유형 미분류)',
     
   };
   const appKo = {NORMAL:'정상', DEFECT:'불량', REVIEW:'검토 필요'};
@@ -926,6 +927,7 @@ function renderCurrentRev(){
     box_dent: '불량: 상자 찌그러짐 (box_dent)',
     box_tear: '불량: 상자 찢어짐 (box_tear)',
     box_wet: '불량: 상자 젖음 (box_wet)',
+    box_defect: '불량 (세부 유형 미분류)',
     
   };
   document.getElementById('revProbBars').innerHTML = Object.keys(labelsKo).map(k => {
