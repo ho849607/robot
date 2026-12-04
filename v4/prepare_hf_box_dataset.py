@@ -84,7 +84,9 @@ def main():
                          "group":f"hf_box_{int(match.group(1)):03d}", "original_split":original_split})
     if len(rows) != 553 or len({r["group"] for r in rows}) != 43:
         raise ValueError("Source differs from documented 553 images / 43 physical boxes; audit required")
-    assignment = group_splits(rows)
+    # Check source group consistency before inference. Allocate the NEW crop-only
+    # benchmark after detection eligibility is known, before any classifier training.
+    group_splits(rows)
     # Same detector crop at training and deployment; no shipping-label classes.
     from ultralytics import YOLO
     model = YOLO(str(a.detector))
@@ -94,6 +96,8 @@ def main():
     crop_dir.mkdir()
     dropped, public, hashes = [], [], {}
     for index, r in enumerate(rows, 1):
+        if index % 50 == 0 or index == len(rows):
+            print(f'Processing {index}/{len(rows)}; accepted={len(public)}, skipped={len(dropped)}', flush=True)
         with Image.open(r["raw"]) as img:
             im = ImageOps.exif_transpose(img).convert("RGB")
             pr = model.predict(im, classes=[0], conf=.30, imgsz=640, device=a.device, verbose=False)[0]
@@ -118,9 +122,28 @@ def main():
             path=crop_dir / (key+".png")
             crop.save(path)
         public.append({"image":str(path.resolve()),"class":r["class"],"group":r["group"],
-                       "source":"real","split":assignment[r["group"]],"confirmed":"yes","license":LICENSE})
-        if index % 50 == 0:
-            print(f"Processed {index}/{len(rows)}",flush=True)
+                       "source":"real","split":"","confirmed":"yes","license":LICENSE})
+    # Audit exclusions even if the eligibility gate fails. Never lower the
+    # minimum physical-group requirement or silently relabel rejected images.
+    eligible_groups = {cls: sorted({r["group"] for r in public if r["class"]==cls})
+                       for cls in ("box_normal","box_defect")}
+    source_groups = {cls: sorted({r["group"] for r in rows if r["class"]==cls})
+                     for cls in ("box_normal","box_defect")}
+    detection_audit = {
+        "input_images":len(rows), "accepted_crops":len(public),
+        "input_by_class":dict(Counter(r["class"] for r in rows)),
+        "accepted_by_class":dict(Counter(r["class"] for r in public)),
+        "source_groups":source_groups, "eligible_groups":eligible_groups,
+        "excluded_groups":{cls:sorted(set(source_groups[cls])-set(eligible_groups[cls])) for cls in source_groups},
+        "dropped":dropped,
+        "note":"Eligibility based only on fixed detector/crop rules, not classifier predictions. Crop-only benchmark, not end-to-end accuracy."
+    }
+    (a.out/"detection_audit.json").write_text(json.dumps(detection_audit,indent=2),encoding="utf-8")
+    print("Eligible physical groups:", {k:len(v) for k,v in eligible_groups.items()},flush=True)
+    print("Detection audit:",a.out/"detection_audit.json",flush=True)
+    assignment = group_splits(public)
+    for r in public:
+        r["split"] = assignment[r["group"]]
     for cls in ("box_normal","box_defect"):
         for split in ("train","val","test"):
             if len({r["group"] for r in public if r["class"]==cls and r["split"]==split})<2:
@@ -145,6 +168,9 @@ def main():
     report={"dataset":DATASET,"revision":revision,"license":LICENSE,
             "original_split_counts":dict(Counter(r["original_split"] for r in rows)),
             "new_group_assignment":assignment,"input_images":len(rows),
+            "split_policy":"fixed detector eligibility first, then seeded physical-group split",
+            "detection_audit":str(a.out/"detection_audit.json"),
+            "excluded_groups":detection_audit["excluded_groups"],
             "public_crops":len(public),"local_train_crops":len(local),
             "images_by_split_class":dict(Counter(r["split"]+"/"+r["class"] for r in public)),
             "detector_sha256":hashlib.sha256(a.detector.read_bytes()).hexdigest(),
