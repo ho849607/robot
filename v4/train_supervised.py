@@ -173,6 +173,17 @@ def init_manifest(root: Path, dest: Path, existing: Path | None) -> None:
                     confirmed=conf_flag,
                 )
             )
+    # Real captures: one folder per physical parcel; never infer its condition.
+    real_root = root / "condition_real"
+    if real_root.is_dir():
+        for p in sorted(real_root.rglob("*")):
+            if not p.is_file() or p.suffix.lower() not in IMG_EXT or p.name.startswith("."):
+                continue
+            rel = p.relative_to(real_root)
+            if len(rel.parts) != 2:
+                raise ValueError("Use condition_real/<physical_group>/<photo>")
+            rows.append(dict(image=norm(str(p.relative_to(root))),group=rel.parts[0],
+                             split="",source="real_unverified",condition="",confirmed="no"))
     if dest.exists():
         raise FileExistsError(f"Will not overwrite: {dest}")
     write_rows(dest, rows)
@@ -382,6 +393,11 @@ def prepare(root: Path, manifest_path: Path, out: Path, task: str, include_bag_n
         active = set(cls["train"])
         if "box_normal" not in active or len(active) < 2 or any(set(cls[sp]) != active for sp in SPLITS):
             raise ValueError("Require confirmed NORMAL and defect classes in all splits; no invented labels")
+        for c in active:
+            for sp in SPLITS:
+                real_groups = {r["group"] for p,r in entries if r["condition"] == c and r["split"] == sp and r["source"] == "real"}
+                if not real_groups:
+                    raise ValueError(f"Need independently confirmed real physical group for {c} in {sp}")
         for sp in SPLITS:
             for c in active:
                 (out / sp / c).mkdir(parents=True)
@@ -409,9 +425,14 @@ def prepare(root: Path, manifest_path: Path, out: Path, task: str, include_bag_n
                 im.save(out / r["split"] / r["condition"] / f"{i:04d}_{stem(p.name)}.jpg", quality=95)
         extra_meta = {}
 
+    counts = Counter(r["split"] for _, r in entries)
+    source_counts = dict(counts)
+    if task == "det":
+        counts.update(bg_patch_counts)
     report = {
         "task": task,
-        "images": dict(Counter(r["split"] for _, r in entries)),
+        "images": dict(counts),
+        "source_images": source_counts,
         "classes": {k: dict(v) for k, v in cls.items()},
         "groups": {sp: sorted({r["group"] for _, r in entries if r["split"] == sp}) for sp in SPLITS},
         **extra_meta,
