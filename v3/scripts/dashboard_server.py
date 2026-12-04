@@ -320,6 +320,7 @@ pre{background:#070b14;border:1px solid var(--border);border-radius:8px;padding:
           <button class="cls-btn" id="cbtn_box_normal" onclick="saveDecision('box_normal')">2: box_normal<br><small style="color:var(--muted)">정상 골판지 상자</small></button>
           <button class="cls-btn" id="cbtn_box_dent" onclick="saveDecision('box_dent')">3: box_dent<br><small style="color:var(--muted)">상자 찌그러짐</small></button>
           <button class="cls-btn" id="cbtn_box_tear" onclick="saveDecision('box_tear')">4: box_tear<br><small style="color:var(--muted)">상자 찢어짐</small></button>
+          <button class="cls-btn" id="cbtn_box_wet" onclick="saveDecision('box_wet')">box_wet<br><small style="color:var(--muted)">상자 젖음</small></button>
           <button class="cls-btn" id="cbtn_box_orientation" onclick="saveDecision('box_orientation')">box_orientation<br><small style="color:var(--muted)">운송장이 윗면에 없음</small></button>
           <button class="cls-btn" id="cbtn_bag_normal" onclick="saveDecision('bag_normal')">0: bag_normal<br><small style="color:var(--muted)">정상 비닐 소포</small></button>
           <button class="cls-btn" id="cbtn_bag_tear" onclick="saveDecision('bag_tear')">1: bag_tear<br><small style="color:var(--muted)">비닐 찢어짐</small></button>
@@ -457,7 +458,7 @@ function renderStatus(d){
         <td>${o.confidence.toFixed(3)}</td>
         <td><b>(${o.center_x.toFixed(1)}, ${o.center_y.toFixed(1)}) px</b></td>
         <td style="color:var(--muted)">uncalibrated (robot_ready: false)</td>
-        <td><span class="badge-sm ${bcls}">${o.condition}</span>${probTxt}<small> ${(o.defect_reasons || []).join(' / ')}</small></td>
+        <td><span class="badge-sm ${bcls}">${o.condition}</span>${probTxt}<small> ${o.label_status ? '운송장 '+({COMPLIANT:'적합',NONCOMPLIANT:'부적합',REVIEW:'검토 필요'}[o.label_status]||o.label_status)+' / 박스 '+({NORMAL:'정상',DEFECT:'불량',REVIEW:'검토 필요'}[o.appearance_condition]||'미확인')+' '+(o.appearance_class||'') : (o.defect_reasons || []).join(' / ')}</small></td>
       </tr>`;
     }).join('');
   }
@@ -647,7 +648,9 @@ function renderLiveReview(){
   img.style.cssText='width:100%;max-height:48vh;object-fit:contain;background:#050811;border-radius:8px';
   const meta=document.createElement('p');
   const score=v=>v==null?'—':(v*100).toFixed(1)+'%';
-  meta.textContent='촬영 '+rec.timestamp.replace('T',' ')+' · 정상 외관 '+score(rec.normal_prob)+' · 파손 외관 '+score(rec.defect_prob)+' · 운송장 방향 '+rec.orientation;
+  const compliance={COMPLIANT:'적합',NONCOMPLIANT:'부적합',REVIEW:'검토 필요'};
+  const appearance={NORMAL:'정상',DEFECT:'불량',REVIEW:'검토 필요'};
+  meta.textContent='촬영 '+rec.timestamp.replace('T',' ')+' · 운송장 '+(compliance[rec.label_status]||rec.orientation)+' · 박스 '+(appearance[rec.appearance_condition]||'미확인')+' '+(rec.appearance_class||'')+' · 외관 정상 점수 '+score(rec.normal_prob)+' / 불량 점수 '+score(rec.defect_prob);
   const reasons=document.createElement('p');
   reasons.textContent='판정 근거: '+((rec.decision_reasons||[]).join(' / ')||'상세 근거 없음');
   detail.append(heading,img,meta,reasons);
@@ -820,7 +823,7 @@ function renderRevList(){
   box.innerHTML = filteredRev.map((it, idx) => {
     let b = '';
     if(it.confirmed_class){
-      const isDef = ['bag_tear','box_dent','box_tear','box_orientation'].includes(it.confirmed_class);
+      const isDef = ['bag_tear','box_dent','box_tear','box_wet','box_orientation'].includes(it.confirmed_class);
       b = `<span class="badge-sm ${isDef?'b-def':'b-done'}">확정: ${it.confirmed_class}</span>`;
     } else if(it.ai_condition === 'UNANALYZED'){
       b = '<span class="badge-sm">미분석</span>';
@@ -901,6 +904,7 @@ function renderCurrentRev(){
     box_normal: '정상 상자 (box_normal)',
     box_dent: '불량: 상자 찌그러짐 (box_dent)',
     box_tear: '불량: 상자 찢어짐 (box_tear)',
+    box_wet: '불량: 상자 젖음 (box_wet)',
     bag_normal: '정상 비닐 (bag_normal)',
     bag_tear: '불량: 비닐 찢어짐 (bag_tear)'
   };
@@ -918,7 +922,7 @@ function renderCurrentRev(){
   document.getElementById('btnAcceptAi').textContent = `🤖 AI 판정(${recCls})으로 즉시 확정 후 다음 ▶`;
   document.getElementById('inpNotes').value = it.notes || '';
 
-  for(const k of ['box_normal','box_dent','box_tear','box_orientation','bag_normal','bag_tear','REVIEW']){
+  for(const k of ['box_normal','box_dent','box_tear','box_wet','box_orientation','bag_normal','bag_tear','REVIEW']){
     const btn = document.getElementById('cbtn_' + k);
     btn.classList.toggle('rec', recCls === k && !it.confirmed_class);
     const active = (k==='REVIEW' && !it.confirmed_class) || (it.confirmed_class === k);
@@ -930,7 +934,9 @@ function renderCurrentRev(){
     • 마스킹 중첩률: ${(it.mask_overlap_ratio*100).toFixed(1)}% | 선명도(Blur): ${it.blur_score.toFixed(1)}<br>
     • AI 판정 근거: <span id="reviewReasons"></span>
   `;
-  document.getElementById('reviewReasons').textContent=(it.decision_reasons || []).join(' / ');
+  const lbl={COMPLIANT:'적합',NONCOMPLIANT:'부적합',REVIEW:'검토 필요'};
+  const body={NORMAL:'정상',DEFECT:'불량',REVIEW:'검토 필요'};
+  document.getElementById('reviewReasons').textContent=(it.label_status ? '운송장 '+(lbl[it.label_status]||it.label_status)+' / 박스 '+(body[it.appearance_condition]||'미확인')+' '+(it.appearance_class||'')+' · ' : '')+(it.decision_reasons || []).join(' / ');
   renderRevImage();
   const analyzeBtn=document.getElementById('btnAnalyzeSelected');
   analyzeBtn.disabled=reviewPending.has(it.uid);
@@ -1212,7 +1218,8 @@ def main():
     args = ap.parse_args()
 
     engine = ParcelDetectorEngine(weights=args.weights, device=args.device)
-    engine._ensure_condition_analyzer()
+    if engine.supervised is None:
+        engine._ensure_condition_analyzer()
     controller = RealtimeStreamController(engine)
     review_store = BoxReviewStore(engine=engine)
     # Batch inspection is explicit in the review tab; never block camera startup on 141 photos.
