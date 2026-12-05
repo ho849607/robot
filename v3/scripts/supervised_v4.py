@@ -10,6 +10,7 @@ import numpy as np
 
 DETECT_NAMES = {0: "box", 1: "label_top", 2: "label_side"}
 BODY_NAMES = {"box_normal", "box_dent", "box_tear", "box_wet"}
+BINARY_BODY_NAMES = {"box_normal", "box_defect"}
 
 
 def combine(label_status: str, body_status: str) -> str:
@@ -61,6 +62,7 @@ class SupervisedInspector:
         condition_path: str | Path | None,
         device: str,
         experimental_analyzer: Any = None,
+        appearance_only: bool = False,
     ):
         from ultralytics import YOLO
 
@@ -69,6 +71,8 @@ class SupervisedInspector:
         self.detector_path = Path(detector_path)
         self.condition_path = Path(condition_path) if condition_path else None
         self.experimental_analyzer = experimental_analyzer
+        # Legacy label evaluation remains available for historical reports only.
+        self.appearance_only = appearance_only
 
         self.detector = YOLO(str(self.detector_path))
         if dict(self.detector.names) != DETECT_NAMES:
@@ -77,7 +81,7 @@ class SupervisedInspector:
         self.body = YOLO(str(self.condition_path)) if (self.condition_path and self.condition_path.is_file()) else None
         if self.body is not None:
             names = set(self.body.names.values())
-            if not names <= BODY_NAMES or "box_normal" not in names or len(names) < 2:
+            if not ((names <= BODY_NAMES and "box_normal" in names and len(names) >= 2) or (appearance_only and names == BINARY_BODY_NAMES)):
                 raise ValueError(f"Unexpected V4 condition class map: {self.body.names}")
 
         # Warm up detector once on fixed 640x640 dummy image to avoid first-frame MPS/CUDA compile stall
@@ -91,13 +95,16 @@ class SupervisedInspector:
         t0 = time.perf_counter()
         h, w = frame.shape[:2]
         det_conf = max(0.25, float(conf))
+        appearance_only = getattr(self, 'appearance_only', False)
 
         with self.lock:
-            pred = self.detector.predict(frame, imgsz=640, conf=det_conf, iou=0.50, device=self.device, verbose=False)[0]
+            pred = self.detector.predict(frame, imgsz=640, conf=det_conf, iou=0.50, device=self.device, verbose=False, **({'classes': [0]} if appearance_only else {}))[0]
             raw_boxes: list[tuple[list[float], float, str]] = []
             labels: list[tuple[list[float], float, str]] = []
             for b in pred.boxes:
                 cls = DETECT_NAMES[int(b.cls.item())]
+                if appearance_only and cls != 'box':
+                    continue
                 x1, y1, x2, y2 = map(float, b.xyxy[0].tolist())
                 bbox = [max(0.0, x1), max(0.0, y1), min(float(w), x2), min(float(h), y2)]
                 bw, bh = bbox[2] - bbox[0], bbox[3] - bbox[1]
@@ -204,11 +211,17 @@ class SupervisedInspector:
                             "y_mm": None,
                             "z_mm": None,
                         },
-                        "condition": "UNVERIFIED",
-                        "condition_class": "parcel",
+                        "condition": "REVIEW" if appearance_only else "UNVERIFIED",
+                        "condition_class": "REVIEW" if appearance_only else "parcel",
+                        "inspection_scope": "box_condition_only" if appearance_only else "dual",
+                        "appearance_condition": "REVIEW",
+                        "appearance_final_condition": "REVIEW",
+                        "appearance_class": "UNVERIFIED",
+                        "normal_prob": None,
+                        "defect_prob": None,
                         "condition_verified": False,
                         "robot_ready": False,
-                        "label_regions": [{"bbox": [round(v, 1) for v in b], "confidence": round(sc, 4), "label": k} for b, sc, k in assigned[i]],
+                        "label_regions": [] if appearance_only else [{"bbox": [round(v, 1) for v in b], "confidence": round(sc, 4), "label": k} for b, sc, k in assigned[i]],
                     })
                     continue
 
@@ -227,7 +240,7 @@ class SupervisedInspector:
                     if probs[body_class] >= 0.80:
                         if body_class != "box_normal":
                             body_status = "DEFECT"
-                        elif set(probs) == BODY_NAMES:
+                        elif set(probs) == BODY_NAMES or (appearance_only and set(probs) == BINARY_BODY_NAMES):
                             body_status = "NORMAL"
                         else:
                             reasons.append("일부 파손 클래스(찢어짐 등) 미학습으로 정상 확정 보류")
@@ -251,16 +264,17 @@ class SupervisedInspector:
                 else:
                     reasons.append("지도학습 외관 분류 모델 미로드(실물 불량 정답 부족으로 학습 보류)")
 
-                if label_status == "COMPLIANT":
-                    reasons.insert(0, f"운송장 적합: 윗면 부착 확인(label_top {top_lbl_conf*100:.1f}%)")
-                elif label_status == "NONCOMPLIANT":
-                    reasons.insert(0, f"운송장 부적합: 옆면 부착 기준 위반(label_side {top_lbl_conf*100:.1f}%)")
-                else:
-                    reasons.insert(0, "운송장 검토 필요: 운송장 미검출 또는 가림/모호함")
+                if not appearance_only:
+                    if label_status == "COMPLIANT":
+                        reasons.insert(0, f"운송장 적합: 윗면 부착 확인(label_top {top_lbl_conf*100:.1f}%)")
+                    elif label_status == "NONCOMPLIANT":
+                        reasons.insert(0, f"운송장 부적합: 옆면 부착 기준 위반(label_side {top_lbl_conf*100:.1f}%)")
+                    else:
+                        reasons.insert(0, "운송장 검토 필요: 운송장 미검출 또는 가림/모호함")
 
                 # Experimental CLIP scores are advisory, never a final physical verdict.
                 final_body_status = "REVIEW" if appearance_source == "experimental_clip_fallback" else body_status
-                status = combine(label_status, final_body_status)
+                status = final_body_status if appearance_only else combine(label_status, final_body_status)
                 if appearance_source == "experimental_clip_fallback":
                     reasons.append("CLIP 외관 추정은 참고용이며 최종 외관 확정에 사용하지 않음")
 
@@ -268,14 +282,14 @@ class SupervisedInspector:
                 defect_reasons: list[str] = []
                 if final_body_status == "DEFECT":
                     defect_reasons.append(body_class)
-                if label_status == "NONCOMPLIANT":
+                if not appearance_only and label_status == "NONCOMPLIANT":
                     defect_reasons.append("box_orientation")
 
                 if len(defect_reasons) >= 2:
                     condition_class = "+".join(defect_reasons)
                 elif final_body_status == "DEFECT":
                     condition_class = body_class
-                elif label_status == "NONCOMPLIANT":
+                elif not appearance_only and label_status == "NONCOMPLIANT":
                     condition_class = "box_orientation"
                 elif status == "NORMAL":
                     condition_class = "box_normal"
@@ -290,7 +304,8 @@ class SupervisedInspector:
                     "class": "parcel",
                     "detector_class": "box",
                     "confidence": round(confidence, 4),
-                    "label_confidence": round(top_lbl_conf, 4),
+                    "inspection_scope": "box_condition_only" if appearance_only else "dual",
+                    **({"label_confidence": round(top_lbl_conf, 4)} if not appearance_only else {}),
                     "bbox": [x1, y1, x2, y2],
                     "center_x": cx,
                     "center_y": cy,
@@ -321,8 +336,7 @@ class SupervisedInspector:
                     "appearance_advisory": appearance_source == "experimental_clip_fallback",
                     "appearance_source": appearance_source,
                     "robot_ready": False,
-                    "label_status": label_status,
-                    "orientation": orientation,
+                    **({"label_status": label_status, "orientation": orientation} if not appearance_only else {}),
                     "appearance_condition": body_status,
                     "appearance_class": body_class,
                     "normal_prob": n_prob,
