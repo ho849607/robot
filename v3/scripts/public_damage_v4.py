@@ -62,6 +62,31 @@ class PublicDamageInspector:
                 "independent_normal_score": round(normal_score, 4),
                 "reference_count": len(self.reference_bank)}
 
+    def _crop_evidence(self, frame: np.ndarray, box: list[float], label: str) -> dict | None:
+        """Recheck the detected parcel without the surrounding scene."""
+        x1, y1, x2, y2 = map(int, box)
+        crop = frame[max(0, y1):y2, max(0, x1):x2]
+        if min(crop.shape[:2]) < 64:
+            return None
+        with self.lock:
+            pred = self.detector.predict(crop, imgsz=640, conf=0.20, iou=0.50,
+                                         device=self.device, verbose=False)[0]
+        candidates = []
+        for b in pred.boxes:
+            found_label = str(pred.names[int(b.cls.item())]).lower()
+            if found_label not in {"normal", "damaged"}:
+                continue
+            bx1, by1, bx2, by2 = b.xyxy[0].tolist()
+            coverage = max(0., bx2-bx1) * max(0., by2-by1) / (crop.shape[0] * crop.shape[1])
+            if coverage >= .60:
+                candidates.append((found_label, float(b.conf.item())))
+        if not candidates:
+            return None
+        best_label, best_score = max(candidates, key=lambda item: item[1])
+        conflicting = any(other != label and confidence >= .30 for other, confidence in candidates)
+        return {"class": best_label, "confidence": round(best_score, 4),
+                "conflicting_class": conflicting}
+
     def inspect(self, frame: np.ndarray, conf: float = 0.30,
                 condition_mode: str = "ai_clip") -> tuple[list[dict], float]:
         start = time.perf_counter()
@@ -93,30 +118,54 @@ class PublicDamageInspector:
             x1, y1, x2, y2 = [round(v, 1) for v in box]
             cx, cy = round((x1 + x2) / 2, 1), round((y1 + y2) / 2, 1)
             reference_evidence = None
+            crop_evidence = None
             corroborated = False
             competing_damage = any(other_label == "damaged" and other_score >= .30
                                    and _iou(box, other_box) >= .40
                                    for other_box, other_score, other_label in found)
-            if (label == "normal" and .70 <= score < .80
-                    and condition_mode != "unverified_only" and not competing_damage):
+            competing_normal = any(other_label == "normal" and other_score >= .30
+                                   and _iou(box, other_box) >= .40
+                                   for other_box, other_score, other_label in found)
+            if (.50 <= score < .80 and condition_mode != "unverified_only"):
+                try:
+                    crop_evidence = self._crop_evidence(frame, box, label)
+                except Exception as exc:
+                    crop_evidence = {"error": f"{exc.__class__.__name__}: {exc}"}
+            if (.50 <= score < .80 and condition_mode != "unverified_only"
+                    and not (competing_damage if label == "normal" else competing_normal)):
                 try:
                     reference_evidence = self._reference_evidence(frame, box)
-                    corroborated = bool(reference_evidence
-                                        and reference_evidence["reference_similarity"] >= .95
-                                        and reference_evidence["independent_normal_score"] >= .90)
                 except Exception as exc:
                     reference_evidence = {"error": f"{exc.__class__.__name__}: {exc}"}
+                crop_agrees = bool(crop_evidence and crop_evidence.get("class") == label
+                                   and crop_evidence.get("confidence", 0) >= .80
+                                   and not crop_evidence.get("conflicting_class"))
+                if label == "normal":
+                    corroborated = bool(reference_evidence and
+                                        ((score >= .70 and reference_evidence.get("reference_similarity", 0) >= .95
+                                          and reference_evidence.get("independent_normal_score", 0) >= .90)
+                                         or (crop_agrees and reference_evidence.get("independent_normal_score", 0) >= .65)))
+                else:
+                    corroborated = bool(reference_evidence and score >= .70 and
+                                        reference_evidence.get("reference_similarity", 1) <= .90 and
+                                        reference_evidence.get("independent_normal_score", 1) <= .10)
+            if label == "normal" and competing_damage:
+                corroborated = False
+            if label == "damaged" and competing_normal:
+                corroborated = False
             hold = condition_mode == "unverified_only" or (score < .80 and not corroborated)
             status = "REVIEW" if hold else ("DEFECT" if label == "damaged" else "NORMAL")
             cls = "REVIEW" if hold else ("box_defect" if label == "damaged" else "box_normal")
             if condition_mode == "unverified_only":
                 reason = "박스 검출 전용 모드가 선택되어 외관 판정을 보류했습니다"
             elif corroborated:
-                reason = (f"공개 모델 정상 점수 {score*100:.1f}%, 정상 참고 유사도 "
-                          f"{reference_evidence['reference_similarity']*100:.1f}%, "
-                          f"별도 시각 모델 정상 지표 {reference_evidence['independent_normal_score']*100:.1f}%")
+                reason = (f"공개 모델 {label} 점수 {score*100:.1f}%, "
+                          f"상자 영역 재분석 {crop_evidence['confidence']*100:.1f}% / " if crop_evidence and crop_evidence.get('class') == label else
+                          f"공개 모델 {label} 점수 {score*100:.1f}%, ")
+                reason += (f"정상 참고 유사도 {reference_evidence['reference_similarity']*100:.1f}%, "
+                           f"별도 시각 모델 정상 지표 {reference_evidence['independent_normal_score']*100:.1f}%")
             elif hold:
-                reason = (f"판별 모델 {label} 점수 {score*100:.1f}%: 80% 기준 미달 — "
+                reason = (f"판별 모델 {label} 점수 {score*100:.1f}%: 추가 근거가 부족해 재검토 — "
                           "보이는 모서리와 박스 면의 눌림·찢어짐을 확인하세요")
                 if reference_evidence and "reference_similarity" in reference_evidence:
                     reason += (f" (정상 참고 유사도 {reference_evidence['reference_similarity']*100:.1f}%, "
@@ -140,6 +189,7 @@ class PublicDamageInspector:
                 # Detection-class confidence is not a calibrated binary probability.
                 "normal_prob": None, "defect_prob": None, "class_probs": {},
                 "reference_evidence": reference_evidence,
+                "crop_evidence": crop_evidence,
                 "decision_reasons": [reason],
                 "defect_reasons": ["box_defect"] if status == "DEFECT" else [],
                 "damage_regions": [], "analyzed_regions": [], "label_regions": [],

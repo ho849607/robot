@@ -18,11 +18,12 @@ class FakeBox:
 
 
 class PublicDamageTests(unittest.TestCase):
-    def inspect(self, boxes, mode="ai_clip", evidence=None):
+    def inspect(self, boxes, mode="ai_clip", evidence=None, crop=None):
         inspector = PublicDamageInspector.__new__(PublicDamageInspector)
         inspector.device = "cpu"
         inspector.lock = threading.Lock()
         inspector._reference_evidence = lambda frame, box: evidence
+        inspector._crop_evidence = lambda frame, box, label: crop
 
         class FakeDetector:
             def predict(self, *args, **kwargs):
@@ -56,6 +57,25 @@ class PublicDamageTests(unittest.TestCase):
         overlapping_damage = FakeBox([55, 55, 440, 440], 0, .40)
         self.assertEqual(self.inspect([normal, overlapping_damage], evidence=yes)[0]["condition"], "REVIEW")
         self.assertEqual(self.inspect([FakeBox([50, 50, 450, 450], 0, .93)], evidence=yes)[0]["condition"], "DEFECT")
+
+    def test_borderline_damaged_requires_independent_visible_damage_evidence(self):
+        torn = FakeBox([50, 50, 450, 450], 0, .754)
+        evidence = {"reference_similarity": .80, "independent_normal_score": .013}
+        self.assertEqual(self.inspect([torn], evidence=evidence)[0]["condition"], "DEFECT")
+        self.assertEqual(self.inspect([torn])[0]["condition"], "REVIEW")
+        possible_false_alarm = {"reference_similarity": .957, "independent_normal_score": .76}
+        self.assertEqual(self.inspect([torn], evidence=possible_false_alarm)[0]["condition"], "REVIEW")
+
+    def test_unusual_normal_shape_needs_crop_and_visual_agreement(self):
+        candidate = FakeBox([50, 50, 450, 450], 1, .595)
+        crop = {"class": "normal", "confidence": .85, "conflicting_class": False}
+        evidence = {"reference_similarity": .87, "independent_normal_score": .88}
+        self.assertEqual(self.inspect([candidate], evidence=evidence, crop=crop)[0]["condition"], "NORMAL")
+        self.assertEqual(self.inspect([candidate], evidence=evidence)[0]["condition"], "REVIEW")
+        conflicting_crop = {"class": "normal", "confidence": .85, "conflicting_class": True}
+        self.assertEqual(self.inspect([candidate], evidence=evidence, crop=conflicting_crop)[0]["condition"], "REVIEW")
+        misleading_clip = {"reference_similarity": .87, "independent_normal_score": .12}
+        self.assertEqual(self.inspect([candidate], evidence=misleading_clip, crop=crop)[0]["condition"], "REVIEW")
 
 
 if __name__ == "__main__":

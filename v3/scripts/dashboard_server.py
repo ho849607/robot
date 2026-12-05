@@ -156,7 +156,7 @@ pre{background:#070b14;border:1px solid var(--border);border-radius:8px;padding:
           <div style="padding:8px 4px;line-height:1.55">
             • <b>macOS 카메라 권한</b>: <code>시스템 설정 &gt; 개인정보 보호 및 보안 &gt; 카메라</code>에서 실행 터미널/IDE 허용<br>
             • <b>Windows 카메라 권한</b>: <code>Windows 설정 &gt; 개인 정보 및 보안 &gt; 카메라</code>에서 <code>데스크톱 앱에서 카메라에 액세스하도록 허용</code> 켬<br>
-            • <b>색상 규칙</b>: 파손 판별 모델 사용 시 <b style="color:#34d399">초록색은 정상</b>, <b style="color:#fca5a5">빨간색은 불량</b>, <b style="color:#fde68a">노란색은 모델 점수 80% 미만의 재검토</b>입니다.<br>
+            • <b>색상 규칙</b>: <b style="color:#34d399">초록색은 정상</b>, <b style="color:#fca5a5">빨간색은 불량</b>, <b style="color:#fde68a">노란색은 추가 근거가 부족한 재검토</b>입니다.<br>
             • <b>거울 모드</b>: 화면만 좌우 반전되며 JSON과 로봇 연동 좌표는 원본 기준입니다.<br>
             • <b>로봇팔 안전 잠금</b>: 카메라 픽셀 좌표(<code>image_pixel</code>)와 로봇 좌표계(<code>robot_base_mm</code>)가 분리되어 있으며 캘리브레이션 전 <code>robot_ready: false</code>로 고정됩니다.
           </div>
@@ -393,7 +393,7 @@ function renderStatus(d){
   if(ms.inspection_mode === 'V4_PUBLIC_DAMAGE'){
     document.getElementById('photoModelGuide').textContent = ms.normal_reference_ready
       ? '공개 파손 모델 + 정상 참고 모델: 외관 손상만 판단합니다. 경계 점수는 두 모델의 근거를 함께 확인합니다.'
-      : '공개 파손 모델: 80% 미만 점수는 재검토합니다.';
+      : '공개 파손 모델: 경계 점수는 상자 영역과 별도 시각 모델을 재확인합니다.';
     const modeOptions = document.getElementById('selCondMode').options;
     modeOptions[0].textContent = '📦 박스 외관 자동 판별 (파손 모델)';
     modeOptions[1].textContent = '🔍 박스 외관 자동 판별 · 기본';
